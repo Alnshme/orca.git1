@@ -11,6 +11,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
+import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { mirrorEntry, safeRemoveTree } from '../pty/overlay-mirror'
 
@@ -33,6 +34,16 @@ function isUsableId(id: string): boolean {
 function toSafeDirName(id: string): string {
   // Why: 32 hex chars (128 bits) makes collisions negligible and stays filesystem-portable (no base64 padding or `/`).
   return createHash('sha256').update(id).digest('hex').slice(0, 32)
+}
+
+// Why: mirror OpenCode/OMO's own XDG fallback so an unset OPENCODE_CONFIG_DIR still finds the user's plugins, auth, and oh-my-openagent.json.
+function getDefaultOpenCodeConfigDir(): string | undefined {
+  const xdgConfig = process.env.XDG_CONFIG_HOME?.trim()
+  const configDir =
+    xdgConfig && xdgConfig.length > 0
+      ? join(xdgConfig, 'opencode')
+      : join(homedir(), '.config', 'opencode')
+  return existsSync(configDir) ? configDir : undefined
 }
 
 export function getOpenCodePluginSource(): string {
@@ -387,7 +398,10 @@ export class OpenCodeHookService {
       return existingConfigDir ? { OPENCODE_CONFIG_DIR: existingConfigDir } : {}
     }
 
-    if (!existingConfigDir) {
+    // Why: with no explicit OPENCODE_CONFIG_DIR, fall back to the user's default config dir so the overlay keeps their plugins, auth, and models.
+    const sourceConfigDir = existingConfigDir ?? getDefaultOpenCodeConfigDir()
+
+    if (!sourceConfigDir) {
       // Why: share one config root so OpenCode's plugin deps don't churn node_modules per terminal.
       const configDir = this.writeSharedPluginConfig()
       if (!configDir) {
@@ -397,19 +411,19 @@ export class OpenCodeHookService {
     }
 
     // Why: don't mkdir the user's (possibly typoed) path — that's the config-replacement failure mode in docs/opencode-config-dir-collision.md; let OpenCode surface it.
-    if (!existsSync(existingConfigDir)) {
-      return { OPENCODE_CONFIG_DIR: existingConfigDir }
+    if (!existsSync(sourceConfigDir)) {
+      return { OPENCODE_CONFIG_DIR: sourceConfigDir }
     }
 
-    const overlayDir = this.getSourceOverlayDir(existingConfigDir)
+    const overlayDir = this.getSourceOverlayDir(sourceConfigDir)
 
     try {
       mkdirSync(overlayDir, { recursive: true })
-      this.mirrorUserConfig(existingConfigDir, overlayDir)
+      this.mirrorUserConfig(sourceConfigDir, overlayDir)
       this.writePluginIntoOverlay(overlayDir)
     } catch {
       // Why: best-effort — symlink creation needs Windows developer mode (else EPERM) and userData may be read-only; preserve the user's config over dropping their auth/models/keymap.
-      return { OPENCODE_CONFIG_DIR: existingConfigDir }
+      return { OPENCODE_CONFIG_DIR: sourceConfigDir }
     }
 
     return { OPENCODE_CONFIG_DIR: overlayDir }
