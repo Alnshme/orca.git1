@@ -4739,14 +4739,26 @@ describe('Store', () => {
     const store = await createStore()
     store.updateSettings({ agentYoloDefaultsMigrated: false })
     const snapshot = structuredClone(store.getSettings())
+    delete snapshot.terminalWordSeparator
+    const listener = vi.fn()
+    store.onSettingsChanged(listener)
 
-    store.updateSettings({ agentDefaultArgs: { claude: '--side-effect' } })
+    store.updateSettings({
+      agentDefaultArgs: { claude: '--side-effect' },
+      terminalWordSeparator: 'temporary'
+    })
     expect(store.getSettings().agentYoloDefaultsMigrated).toBe(true)
+    listener.mockClear()
 
-    store.restoreSettingsSnapshot(snapshot)
+    store.restoreSettingsSnapshot(snapshot, { notifyListeners: true })
 
     expect(store.getSettings()).toEqual(snapshot)
     expect(store.getSettings().agentYoloDefaultsMigrated).toBe(false)
+    expect(listener).toHaveBeenCalledWith(
+      expect.objectContaining({ terminalWordSeparator: undefined }),
+      snapshot,
+      undefined
+    )
   })
 
   it('does not notify settings listeners unless requested by the producer', async () => {
