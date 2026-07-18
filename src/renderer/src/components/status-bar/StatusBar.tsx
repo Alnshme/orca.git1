@@ -55,6 +55,7 @@ import {
   formatResetCreditExpiry,
   getProviderUsageStatusLabel
 } from './tooltip'
+import { formatCurrencyAmount } from '../../../../shared/currency-format'
 import { ClaudeIcon, GeminiIcon, MiniMaxIcon, OpenAIIcon, OpenCodeGoIcon } from './icons'
 import { AgentIcon } from '@/lib/agent-catalog'
 import { formatWindowLabel } from '@/lib/window-label-formatter'
@@ -1114,7 +1115,24 @@ function WindowLabel({
 // the rest (Flash Lite, experimental) are secondary and would clutter the bar.
 const STATUS_BAR_BUCKET_NAMES = new Set(['Flash', 'Pro', '1.5 Pro'])
 
-function ProviderSegment({
+// A plan spends into its overage balance only once an included window is
+// exhausted. Treat ~100% as capped to tolerate provider rounding.
+const CAP_THRESHOLD_PERCENT = 99.5
+
+// Why: the overage balance stays hidden in the compact bar until the plan is
+// actually spending it — the balance must be spendable (enabled) and a
+// session/weekly/monthly window must be capped — so it appears (and visibly
+// counts down) exactly when it matters.
+function isExtraUsageActive(p: ProviderRateLimits): boolean {
+  if (!p.extraUsage || !p.extraUsage.enabled) {
+    return false
+  }
+  return [p.session, p.weekly, p.monthly, p.fableWeekly].some(
+    (w) => w != null && clampUsedPercent(w.usedPercent) >= CAP_THRESHOLD_PERCENT
+  )
+}
+
+export function ProviderSegment({
   p,
   compact,
   display
@@ -1218,6 +1236,8 @@ function ProviderSegment({
       : null
   ].filter((w): w is { key: string; window: RateLimitWindow; label: string } => w !== null)
 
+  const showBalance = isExtraUsageActive(p)
+
   return (
     <span className="inline-flex items-center gap-1.5">
       <ProviderIcon provider={provider} />
@@ -1228,6 +1248,15 @@ function ProviderSegment({
           <WindowLabel w={window.window} label={window.label} display={display} />
         </React.Fragment>
       ))}
+      {showBalance && p.extraUsage && (
+        <>
+          {visibleWindows.length > 0 && <span className="text-muted-foreground">·</span>}
+          <span className="tabular-nums">
+            {formatCurrencyAmount(p.extraUsage.balance, p.extraUsage.currencyCode)}{' '}
+            {translate('auto.components.status.bar.StatusBar.4fba7dc1e7', 'bal')}
+          </span>
+        </>
+      )}
       {isStale && <AlertTriangle size={11} className="text-muted-foreground/80" />}
     </span>
   )

@@ -1,7 +1,11 @@
 import { net } from 'electron'
 import { randomUUID } from 'node:crypto'
-import type { ProviderRateLimits, RateLimitWindow } from '../../shared/rate-limit-types'
-import { parseSubscriptionFromPageText } from './opencode-go-page-scraper'
+import type {
+  ExtraUsageBalance,
+  ProviderRateLimits,
+  RateLimitWindow
+} from '../../shared/rate-limit-types'
+import { parseSubscriptionFromPageText, parseZenBalanceUsd } from './opencode-go-page-scraper'
 
 const OPENCODE_BASE_URL = 'https://opencode.ai'
 const OPENCODE_SERVER_URL = 'https://opencode.ai/_server'
@@ -64,6 +68,24 @@ function parseWorkspaceIds(text: string): string[] {
     }
   }
   return ids
+}
+
+// The Zen balance is pay-as-you-go credit with no cap or reset — represent it
+// as an uncapped balance (only `balance` set) so the UI shows a plain amount.
+function makeZenBalance(balanceUsd: number | null): ExtraUsageBalance | null {
+  if (balanceUsd === null) {
+    return null
+  }
+  return {
+    balance: Math.max(0, balanceUsd),
+    currencyCode: 'USD',
+    enabled: true,
+    disabledReason: null,
+    spent: null,
+    spendLimit: null,
+    spentPercent: null,
+    resetsAt: null
+  }
 }
 
 function makeWindow(
@@ -224,6 +246,7 @@ export async function fetchOpenCodeGoRateLimits(
           session: makeWindow(parsed.rollingUsagePercent, parsed.rollingResetInSec, 300),
           weekly: makeWindow(parsed.weeklyUsagePercent, parsed.weeklyResetInSec, 10080),
           monthly,
+          extraUsage: makeZenBalance(parseZenBalanceUsd(pageText)),
           updatedAt: Date.now(),
           error: null,
           status: 'ok'
