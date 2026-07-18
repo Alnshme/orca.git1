@@ -71,6 +71,11 @@ import {
   shouldShowSessionHeaderChecksAction,
   panelRouteDescriptor
 } from '../../../../src/session/session-panel-host'
+import {
+  BULK_TAB_CLOSE_ACTIONS,
+  selectBulkCloseTabs,
+  type BulkTabCloseMode
+} from '../../../../src/session/mobile-tab-close-selection'
 import { useMobilePrBranchContext } from '../../../../src/session/use-mobile-pr-branch-context'
 import { SessionDockColumn } from '../../../../src/session/SessionDockColumn'
 import { MobileSessionHeaderIconButton } from '../../../../src/session/MobileSessionHeaderIconButton'
@@ -4279,7 +4284,10 @@ export default function SessionScreen() {
         // snapshot (gated by snapshotVersion) instead of a blind 300ms refetch
         // that re-applied whatever the host had — often the not-yet-closed list.
         closedTabTombstonesRef.current.set(tab.id, Date.now() + 10_000)
-        if (activeSessionTabId === tab.id) {
+        // Why: bulk close re-activates the anchor before awaiting each close;
+        // the render-synced ref sees that switch while this closure would not,
+        // so comparing against the ref keeps the anchor from being nulled out.
+        if (activeSessionTabIdRef.current === tab.id) {
           activeSessionTabTypeRef.current = null
           setActiveSessionTabId(null)
           activeHandleRef.current = null
@@ -4290,6 +4298,46 @@ export default function SessionScreen() {
       // Close failed — keep the authoritative session snapshot visible.
     }
   }
+
+  const selectClosableSessionTabs = (anchorTabId: string, mode: BulkTabCloseMode) =>
+    selectBulkCloseTabs(sessionTabsRef.current, anchorTabId, mode).filter((candidate) => {
+      if (candidate.type !== 'markdown') {
+        return true
+      }
+      // Why: the tab list's isDirty can lag behind a phone draft; the local
+      // markdown doc state is the authority on unsaved edits.
+      const doc = markdownDocs.get(candidate.id)
+      return !(doc?.status === 'ready' && doc.isDirty)
+    })
+
+  async function handleBulkCloseSessionTabs(anchor: MobileSessionTab, mode: BulkTabCloseMode) {
+    const targets = selectClosableSessionTabs(anchor.id, mode)
+    const activeWasTargeted = targets.some(
+      (candidate) => candidate.id === activeSessionTabIdRef.current
+    )
+    // Why: activate the anchor before the per-tab close round-trips so the user
+    // never sits on a dying tab or an empty pane while the loop runs.
+    if (activeWasTargeted) {
+      switchSessionTab(anchor)
+    }
+    for (const target of targets) {
+      await handleCloseSessionTab(target)
+    }
+  }
+
+  const bulkCloseSheetActions = (anchor: MobileSessionTab | null, dismiss: () => void) =>
+    anchor === null
+      ? []
+      : BULK_TAB_CLOSE_ACTIONS.filter(
+          ({ mode }) => selectClosableSessionTabs(anchor.id, mode).length > 0
+        ).map(({ mode, label }) => ({
+          label,
+          destructive: true,
+          onPress: () => {
+            dismiss()
+            void handleBulkCloseSessionTabs(anchor, mode)
+          }
+        }))
 
   const isPhoneMode = (handle: string | null): boolean => {
     if (!handle) {
@@ -5331,19 +5379,30 @@ export default function SessionScreen() {
       <ActionSheetModal
         visible={actionTarget != null}
         title={actionTarget?.title || 'Terminal'}
-        actions={getMobileTerminalActionSheetActions({
-          target: actionTarget,
-          tabs: sessionTabs.filter((tab) => tab.type === 'terminal'),
-          isTabChatView: nativeChatController.isTabChatView,
-          nativeChatTranscriptIsLocalReadable,
-          onDismiss: () => setActionTarget(null),
-          onToggleChat: toggleTabChatView,
-          isPhoneMode,
-          onToggleDisplayMode: (handle) => void toggleDisplayMode(handle),
-          onRename: setRenameTarget,
-          onClear: (target) => void handleClearTerminal(target),
-          onClose: (target) => void handleCloseTerminal(target)
-        })}
+        actions={[
+          ...getMobileTerminalActionSheetActions({
+            target: actionTarget,
+            tabs: sessionTabs.filter((tab) => tab.type === 'terminal'),
+            isTabChatView: nativeChatController.isTabChatView,
+            nativeChatTranscriptIsLocalReadable,
+            onDismiss: () => setActionTarget(null),
+            onToggleChat: toggleTabChatView,
+            isPhoneMode,
+            onToggleDisplayMode: (handle) => void toggleDisplayMode(handle),
+            onRename: setRenameTarget,
+            onClear: (target) => void handleClearTerminal(target),
+            onClose: (target) => void handleCloseTerminal(target)
+          }),
+          ...bulkCloseSheetActions(
+            actionTarget
+              ? (sessionTabs.find(
+                  (candidate) =>
+                    candidate.type === 'terminal' && candidate.terminal === actionTarget.handle
+                ) ?? null)
+              : null,
+            () => setActionTarget(null)
+          )
+        ]}
         onClose={() => setActionTarget(null)}
       />
       <ActionSheetModal
@@ -5383,7 +5442,8 @@ export default function SessionScreen() {
                 void handleCloseSessionTab(target)
               }
             }
-          }
+          },
+          ...bulkCloseSheetActions(markdownActionTarget, () => setMarkdownActionTarget(null))
         ]}
         onClose={() => setMarkdownActionTarget(null)}
       />
@@ -5412,7 +5472,8 @@ export default function SessionScreen() {
                 void handleCloseSessionTab(target)
               }
             }
-          }
+          },
+          ...bulkCloseSheetActions(fileActionTarget, () => setFileActionTarget(null))
         ]}
         onClose={() => setFileActionTarget(null)}
       />
@@ -5421,6 +5482,9 @@ export default function SessionScreen() {
         onClose={() => setBrowserActionTarget(null)}
         onNavigate={handleBrowserNavigationCommand}
         onCloseTab={handleCloseSessionTab}
+        trailingActions={bulkCloseSheetActions(browserActionTarget, () =>
+          setBrowserActionTarget(null)
+        )}
       />
       <ActionSheetModal
         visible={leaveDrafts != null}
