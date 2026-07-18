@@ -250,6 +250,7 @@ let watcherShutdownPromise: Promise<void> | null = null
 let watcherShutdownDone = false
 let automations: AutomationService | null = null
 let keybindings: KeybindingService | null = null
+let portableSettingsSync: PortableSettingsSyncService | null = null
 // Why: a reload/teardown intent set for one renderer must not leak to a later load.
 // The recovery reload re-fires did-finish-load, so its flag lets the local-PTY orphan
 // sweep spare live sessions across that one reload (#5787).
@@ -1068,7 +1069,13 @@ function openMainWindow(): BrowserWindow {
         await preserveAgentAuthBeforeRestart({ codexRuntimeHome, claudeRuntimeAuth, store })
       },
       onOrcaProfileAuthMutation: () => desktopRelayService?.authMutated(),
-      onBeforeOrcaProfileSignOut: () => desktopRelayService?.fenceAndCloseNow()
+      onBeforeOrcaProfileSignOut: () => desktopRelayService?.fenceAndCloseNow(),
+      onRuntimeEnvironmentReachable: (environmentId) => {
+        const sync = portableSettingsSync
+        if (sync?.getState(environmentId)?.enabled) {
+          void sync.syncNow(environmentId).catch(() => undefined)
+        }
+      }
     }
   )
   automations.setWebContents(window.webContents)
@@ -1917,7 +1924,7 @@ app.whenReady().then(async () => {
       }
     }
   })
-  const portableSettingsSync = new PortableSettingsSyncService({
+  const settingsSyncService = new PortableSettingsSyncService({
     configPath: join(activeOrcaProfile.profileDirectory, 'portable-settings-sync.json'),
     store,
     keybindings,
@@ -1928,8 +1935,9 @@ app.whenReady().then(async () => {
         (environment) => environment.id === environmentId
       )
   })
-  portableSettingsSync.start()
-  registerPortableSettingsSyncHandlers(portableSettingsSync)
+  portableSettingsSync = settingsSyncService
+  settingsSyncService.start()
+  registerPortableSettingsSyncHandlers(settingsSyncService)
   browserManager.setSettingsResolver(() => ({ keybindings: keybindings?.getOverrides() }))
   rateLimits.setInactiveClaudeAccountsResolver(() => {
     const settings = store!.getSettings()
@@ -1996,7 +2004,7 @@ app.whenReady().then(async () => {
       isAgentStatusHooksEnabled(store?.getSettings()) ? agentHookServer.buildPtyEnv() : {},
     portableSettings: createPortableSettingsRuntimeService(store, keybindings, {
       onKeybindingsChanged: broadcastKeybindingsChanged,
-      runWithoutOutboundSync: (operation) => portableSettingsSync.runWithoutOutboundSync(operation)
+      runWithoutOutboundSync: (operation) => settingsSyncService.runWithoutOutboundSync(operation)
     })
   })
   runtime = runtimeService
