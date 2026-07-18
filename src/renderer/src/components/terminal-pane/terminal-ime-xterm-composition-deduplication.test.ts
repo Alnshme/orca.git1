@@ -37,6 +37,40 @@ function dispatchKeypress(textarea: HTMLTextAreaElement, text: string): void {
   textarea.dispatchEvent(keypress)
 }
 
+type CompositionHelperInternals = {
+  _pendingKeypressData: string
+  _isSendingComposition: boolean
+  _sendCompositionInput: (input: string) => void
+}
+
+function compositionHelperOf(terminal: Terminal): CompositionHelperInternals {
+  return (
+    terminal as unknown as {
+      _core: { _compositionHelper: CompositionHelperInternals }
+    }
+  )._core._compositionHelper
+}
+
+/**
+ * Why: CodeRabbit flagged the xterm-patch merge heuristic as untested for edge
+ * cases. Drive `_sendCompositionInput` directly so we cover empty strings,
+ * full duplicates, prefix/suffix overlaps, no-overlap, and surrogate pairs
+ * without depending on full composition event timing.
+ */
+function mergeCompositionInput(
+  terminal: Terminal,
+  keypress: string,
+  compositionInput: string
+): string {
+  const helper = compositionHelperOf(terminal)
+  const emitted: string[] = []
+  const dispose = terminal.onData((data) => emitted.push(data))
+  helper._pendingKeypressData = keypress
+  helper._sendCompositionInput(compositionInput)
+  dispose.dispose()
+  return emitted.join('')
+}
+
 describe('xterm IME composition de-duplication', () => {
   beforeEach(() => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
@@ -47,6 +81,88 @@ describe('xterm IME composition de-duplication', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     document.body.replaceChildren()
+  })
+
+  describe('_sendCompositionInput merge heuristic', () => {
+    it.each([
+      {
+        name: 'empty keypress keeps composition candidate',
+        keypress: '',
+        input: '한',
+        expected: '한'
+      },
+      {
+        name: 'empty composition keeps keypress',
+        keypress: '한',
+        input: '',
+        expected: '한'
+      },
+      {
+        name: 'both empty emits nothing',
+        keypress: '',
+        input: '',
+        expected: ''
+      },
+      {
+        name: 'full duplicate is not repeated',
+        keypress: '한',
+        input: '한',
+        expected: '한'
+      },
+      {
+        name: 'keypress is a suffix of composition (partial suffix overlap)',
+        keypress: '한',
+        input: '가한',
+        expected: '가한'
+      },
+      {
+        name: 'keypress is a prefix of composition (partial prefix containment)',
+        keypress: '한',
+        input: '한a',
+        expected: '한a'
+      },
+      {
+        name: 'composition is a prefix of keypress',
+        keypress: '한ab',
+        input: '한',
+        expected: '한ab'
+      },
+      {
+        name: 'no shared edge concatenates keypress then composition',
+        keypress: '한',
+        input: 'a',
+        expected: '한a'
+      },
+      {
+        name: 'overlapping edge prefers composition-first when longer',
+        keypress: 'bc',
+        input: 'ab',
+        expected: 'abc'
+      },
+      {
+        name: 'repeated characters do not double-emit full keypress',
+        keypress: 'aa',
+        input: 'a',
+        expected: 'aa'
+      },
+      {
+        name: 'surrogate-pair emoji composition is preserved whole',
+        keypress: '👍',
+        input: '👍!',
+        expected: '👍!'
+      },
+      {
+        name: 'surrogate-pair keypress not duplicated when composition matches',
+        keypress: '👍',
+        input: '👍',
+        expected: '👍'
+      }
+    ])('$name', ({ keypress, input, expected }) => {
+      const { terminal } = openTerminal()
+      expect(mergeCompositionInput(terminal, keypress, input)).toBe(expected)
+      expect(compositionHelperOf(terminal)._pendingKeypressData).toBe('')
+      terminal.dispose()
+    })
   })
 
   it('emits a post-composition IBus Hangul keypress only once', async () => {
