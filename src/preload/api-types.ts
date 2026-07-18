@@ -242,6 +242,10 @@ import type { SetupScriptImportCandidate } from '../shared/setup-script-imports'
 import type { GitHistoryOptions, GitHistoryResult } from '../shared/git-history'
 import type { PublicKnownRuntimeEnvironment } from '../shared/runtime-environments'
 import type {
+  PortableSettingsSyncConfigureArgs,
+  PortableSettingsSyncState
+} from '../shared/portable-settings-sync'
+import type {
   EphemeralVmRecipeDoctorResult,
   EphemeralVmRecipeResultWarning
 } from '../shared/ephemeral-vm-recipes'
@@ -3052,6 +3056,14 @@ export type PreloadApi = {
     onBrowserDriverChanged: (
       callback: (event: { browserPageId: string; driver: RuntimeBrowserDriverState }) => void
     ) => () => void
+  }
+  portableSettingsSync: {
+    list: () => Promise<PortableSettingsSyncState[]>
+    configure: (args: PortableSettingsSyncConfigureArgs) => Promise<PortableSettingsSyncState>
+    pause: (args: { environmentId: string }) => Promise<PortableSettingsSyncState>
+    stop: (args: { environmentId: string }) => Promise<void>
+    syncNow: (args: { environmentId: string }) => Promise<PortableSettingsSyncState>
+    onChanged: (callback: (states: PortableSettingsSyncState[]) => void) => () => void
   }
   runtimeEnvironments: {
     list: () => Promise<PublicKnownRuntimeEnvironment[]>

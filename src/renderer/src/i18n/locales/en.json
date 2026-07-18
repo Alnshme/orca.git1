@@ -6433,14 +6433,20 @@
           "advertiseThisApp": "Advertise this app as a server",
           "advertiseThisAppHelp": "Create access links for browsers, mobile clients, or another Orca client to connect back to this running app.",
           "runtimeReachable": "{{value0}} is reachable.",
-          "importSettings": "Import local settings"
+          "syncSettings": "Sync settings",
+          "settingsSyncPaused": "Settings sync paused",
+          "settingsSyncPending": "Settings waiting to sync",
+          "settingsSyncing": "Syncing settings…",
+          "settingsSynced": "Settings synced",
+          "settingsSyncFailed": "Settings sync failed"
         },
-        "RuntimeSettingsImportDialog": {
+        "RuntimeSettingsSyncDialog": {
           "loadFailed": "Could not compare settings with this server.",
-          "success": "Imported settings to {{value0}}.",
-          "applyFailed": "Could not import settings to this server.",
-          "title": "Import settings to {{value0}}",
-          "description": "Preview portable preferences from this machine, then choose what the linked server should adopt.",
+          "success": "Synced settings to {{value0}}.",
+          "syncStarted": "Settings will stay synced to {{value0}}.",
+          "applyFailed": "Could not sync settings to this server.",
+          "title": "Sync settings to {{value0}}",
+          "description": "Choose which preferences this Orca should send to the linked server.",
           "security": "Accounts, credentials, secrets, machine paths, histories, and integration sessions are never included.",
           "comparing": "Comparing settings…",
           "retry": "Try again",
@@ -6448,13 +6454,18 @@
           "change": "1 change",
           "changes": "{{value0}} changes",
           "cancel": "Cancel",
-          "import": "Import selected",
+          "startSyncing": "Start syncing",
+          "syncNow": "Sync now",
+          "keepInSync": "Keep these settings in sync",
+          "keepInSyncHelp": "This Orca becomes the source of truth. Changes sync after a short delay and whenever the server reconnects.",
+          "stopSyncing": "Stop syncing",
           "appearance": "Appearance",
           "appearanceHelp": "Theme, fonts, terminal visuals, diff layout, and sidebar presentation.",
           "input": "Input and shortcuts",
           "inputHelp": "Keyboard shortcuts, editor behavior, terminal scrolling, mouse, and paste preferences.",
           "workflow": "Agents and workflow",
-          "workflowHelp": "Agent defaults, Git behavior, task views, prompt cache, and tab preferences."
+          "workflowHelp": "Agent defaults, Git behavior, task views, prompt cache, and tab preferences.",
+          "syncStopped": "Stopped settings sync to {{value0}}."
         },
         "RuntimePairingGeneratedUrlRows": {
           "0495f68959": "Copy {{value0}}"

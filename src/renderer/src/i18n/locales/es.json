@@ -6373,14 +6373,19 @@
           "advertiseThisApp": "Anunciar esta app como servidor",
           "advertiseThisAppHelp": "Crea enlaces de acceso para que navegadores, clientes móviles u otro cliente de Orca se conecten a esta app en ejecución.",
           "runtimeReachable": "{{value0}} está accesible.",
-          "importSettings": "Importar configuración local"
+          "syncSettings": "Sincronizar configuración",
+          "settingsSyncPaused": "Sincronización de configuración en pausa",
+          "settingsSyncPending": "Configuración pendiente de sincronización",
+          "settingsSyncing": "Sincronizando configuración…",
+          "settingsSynced": "Configuración sincronizada",
+          "settingsSyncFailed": "Error al sincronizar la configuración"
         },
-        "RuntimeSettingsImportDialog": {
+        "RuntimeSettingsSyncDialog": {
           "loadFailed": "No se pudo comparar la configuración con este servidor.",
-          "success": "Configuración importada a {{value0}}.",
-          "applyFailed": "No se pudo importar la configuración a este servidor.",
-          "title": "Importar configuración a {{value0}}",
-          "description": "Previsualiza las preferencias portátiles de este equipo y elige cuáles debe adoptar el servidor vinculado.",
+          "success": "Configuración sincronizada con {{value0}}.",
+          "applyFailed": "No se pudo sincronizar la configuración con este servidor.",
+          "title": "Sincronizar configuración con {{value0}}",
+          "description": "Elige qué preferencias debe enviar este Orca al servidor vinculado.",
           "security": "Nunca se incluyen cuentas, credenciales, secretos, rutas del equipo, historiales ni sesiones de integraciones.",
           "comparing": "Comparando configuración…",
           "retry": "Intentar de nuevo",
@@ -6388,13 +6393,19 @@
           "change": "1 cambio",
           "changes": "{{value0}} cambios",
           "cancel": "Cancelar",
-          "import": "Importar selección",
           "appearance": "Apariencia",
           "appearanceHelp": "Tema, fuentes, aspecto del terminal, diseño de diferencias y presentación de la barra lateral.",
           "input": "Entrada y atajos",
           "inputHelp": "Atajos de teclado, comportamiento del editor y preferencias de desplazamiento, ratón y pegado del terminal.",
           "workflow": "Agentes y flujo de trabajo",
-          "workflowHelp": "Valores predeterminados de agentes, comportamiento de Git, vistas de tareas, caché de prompts y preferencias de pestañas."
+          "workflowHelp": "Valores predeterminados de agentes, comportamiento de Git, vistas de tareas, caché de prompts y preferencias de pestañas.",
+          "syncStarted": "La configuración se mantendrá sincronizada con {{value0}}.",
+          "startSyncing": "Iniciar sincronización",
+          "syncNow": "Sincronizar ahora",
+          "keepInSync": "Mantener esta configuración sincronizada",
+          "keepInSyncHelp": "Este Orca se convierte en la fuente principal. Los cambios se sincronizan tras una breve espera y cuando el servidor vuelve a conectarse.",
+          "stopSyncing": "Detener sincronización",
+          "syncStopped": "Se detuvo la sincronización de configuración con {{value0}}."
         },
         "RuntimePairingGeneratedUrlRows": {
           "0495f68959": "Copiar {{value0}}"

@@ -48,7 +48,7 @@ export const TERMINAL_QUERY_REPLY_INPUT_RUNTIME_CAPABILITY =
 // replay ambiguous cutovers when the host advertises idempotent create support.
 export const WORKTREE_CREATE_IDEMPOTENCY_RUNTIME_CAPABILITY =
   'worktree.create-idempotency.v1' as const
-export const PORTABLE_SETTINGS_RUNTIME_CAPABILITY = 'settings.portable-import.v1' as const
+export const PORTABLE_SETTINGS_RUNTIME_CAPABILITY = 'settings.portable-sync.v1' as const
 
 export const RUNTIME_CAPABILITIES = [
   'runtime.status.compat.v1',
