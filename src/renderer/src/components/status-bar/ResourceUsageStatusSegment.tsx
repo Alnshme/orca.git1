@@ -43,7 +43,6 @@ import { isFolderRepo } from '../../../../shared/repo-kind'
 import { isWorkspaceOldForCleanup } from '../../../../shared/workspace-cleanup'
 import { mergeSnapshotAndSessions, UNATTRIBUTED_REPO_ID } from './mergeSnapshotAndSessions'
 import type {
-  DaemonSession,
   Metric,
   UnifiedProjectGroup,
   UnifiedSessionRow,
@@ -77,11 +76,17 @@ import {
   countUnboundDaemonSessions,
   type ResourceSessionBindingInputs
 } from './resource-session-bindings'
-import { createClosedResourceSessionCountSelector } from './resource-session-count-selector'
+import {
+  EMPTY_DAEMON_SESSION_INVENTORY,
+  inventoryFromSessions,
+  inventoryHasUnknownLivePty,
+  removeSessionFromInventory,
+  removeSessionsFromInventory,
+  type DaemonSessionInventory
+} from './resource-session-inventory'
 import { translate } from '@/i18n/i18n'
 
 const POLL_MS = 2_000
-const selectClosedResourceSessionCount = createClosedResourceSessionCountSelector()
 
 type SortOption = 'memory' | 'cpu' | 'name'
 
@@ -757,7 +762,9 @@ export function ResourceUsageStatusSegment({
   const memorySnapshotError = useAppStore((s) => s.memorySnapshotError)
   const fetchSnapshot = useAppStore((s) => s.fetchMemorySnapshot)
   const workspaceSessionReady = useAppStore((s) => s.workspaceSessionReady)
-  const closedSessionCount = useAppStore(selectClosedResourceSessionCount)
+  // Why: closed-badge create detection needs live mounted PTY ids only. Wake
+  // hints must not drive the count (they inflated the old boundPtyIds badge).
+  const livePtyIdsByTabId = useAppStore((s) => s.ptyIdsByTabId)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const openModal = useAppStore((s) => s.openModal)
   const openSpacePage = useAppStore((s) => s.openSpacePage)
@@ -772,7 +779,13 @@ export function ResourceUsageStatusSegment({
   const [collapsedRepos, setCollapsedRepos] = useState<Set<string>>(new Set())
   const [collapsedWorktrees, setCollapsedWorktrees] = useState<Set<string>>(new Set())
   const [appCollapsed, setAppCollapsed] = useState(true)
-  const [sessions, setSessions] = useState<DaemonSession[]>([])
+  // Why: badge count must track real daemon inventory, not tab/layout wake
+  // hints. Cache listSessions results so the closed chip stays accurate
+  // without continuous global polling.
+  const [sessionInventory, setSessionInventory] = useState<DaemonSessionInventory>(
+    EMPTY_DAEMON_SESSION_INVENTORY
+  )
+  const sessions = sessionInventory.sessions
   const [sessionsError, setSessionsError] = useState(false)
   const [killConfirm, setKillConfirm] = useState<UnifiedSessionRow | null>(null)
   const [killing, setKilling] = useState(false)
@@ -842,7 +855,7 @@ export function ResourceUsageStatusSegment({
       if (!mountedRef.current) {
         return
       }
-      setSessions(result)
+      setSessionInventory(inventoryFromSessions(result))
       setSessionsError(false)
     } catch {
       if (mountedRef.current) {
@@ -882,19 +895,29 @@ export function ResourceUsageStatusSegment({
   }
   const spaceScanReady = nextSpaceScanSnapshot.ready
 
-  // Poll memory when popover is open. Sessions are refreshed on open and after
-  // session actions; a closed status-bar badge must not globally inventory
-  // daemon PTYs because large preserved-session sets make that visible while
-  // typing.
+  // Why: seed the closed badge once session restore is ready — both RAM
+  // (memory snapshot) and terminal count (daemon listSessions). Without this,
+  // the chip shows "—" / 0 until the user opens Resource Manager. Do not use
+  // tab/layout wake-hint counts for sessions — they stay high after sessions
+  // die and produced the inflated 60+ closed chip.
+  useEffect(() => {
+    if (!workspaceSessionReady) {
+      setSessionInventory(EMPTY_DAEMON_SESSION_INVENTORY)
+      return
+    }
+    void fetchSnapshot()
+    void refreshSessions()
+  }, [workspaceSessionReady, fetchSnapshot, refreshSessions])
+
+  // Poll memory only while the popover is open. Session inventory is still
+  // explicit-on-open/action/seed (not a closed interval) because full
+  // listSessions can pause input with large preserved-session sets.
   useEffect(() => {
     if (!open) {
       return
     }
     void fetchSnapshot()
     void refreshSessions()
-    // Why: only the memory snapshot keeps an interval while the popover is
-    // open. Session inventory is explicit-on-open/action because it can be
-    // expensive with many daemon-preserved terminals.
     const memTimer = window.setInterval(() => {
       void fetchSnapshot()
     }, POLL_MS)
@@ -902,6 +925,32 @@ export function ResourceUsageStatusSegment({
       window.clearInterval(memTimer)
     }
   }, [open, fetchSnapshot, refreshSessions])
+
+  // Why: read inventory via ref so live-PTY create detection re-runs only when
+  // the mounted PTY map changes — not after every listSessions result (which
+  // could loop if a live id is temporarily absent from the daemon list).
+  const sessionInventoryRef = useRef(sessionInventory)
+  sessionInventoryRef.current = sessionInventory
+
+  // Why: when a new terminal mounts while the popover is closed, re-inventory
+  // once so the badge tracks creates without a closed-state poll loop.
+  useEffect(() => {
+    if (open || !workspaceSessionReady) {
+      return
+    }
+    if (!inventoryHasUnknownLivePty(sessionInventoryRef.current, livePtyIdsByTabId)) {
+      return
+    }
+    void refreshSessions()
+  }, [open, workspaceSessionReady, livePtyIdsByTabId, refreshSessions])
+
+  // Why: exits (including kills that race list refresh) should drop the badge
+  // immediately without waiting for the next open.
+  useEffect(() => {
+    return window.api.pty.onExit(({ id }) => {
+      setSessionInventory((prev) => removeSessionFromInventory(prev, id))
+    })
+  }, [])
 
   const repoDisplayNameById = useMemo(() => {
     const map = new Map<string, string>()
@@ -1006,7 +1055,9 @@ export function ResourceUsageStatusSegment({
     return countUnboundDaemonSessions(sessions, resourceSessionBindings)
   }, [open, sessions, resourceSessionBindings, workspaceSessionReady])
 
-  const triggerSessionCount = open ? sessions.length : closedSessionCount
+  // Why: open and closed badges share the same daemon inventory cache. The old
+  // closed path used boundPtyIds (wake hints) and inflated the chip to 60+.
+  const triggerSessionCount = sessionInventory.count
 
   const { totalMemory, totalCpu, hostShare, memBadgeLabel } = useMemo(() => {
     const memory = resourceSnapshot?.totalMemory ?? 0
@@ -1105,7 +1156,7 @@ export function ResourceUsageStatusSegment({
       // (with optimistic removal) — same UX as a one-off kill from the
       // bulk "Kill orphan terminals" button. Bound sessions still confirm.
       if (!session.bound) {
-        setSessions((prev) => prev.filter((s) => s.id !== session.sessionId))
+        setSessionInventory((prev) => removeSessionFromInventory(prev, session.sessionId))
         // Why: await the kill before refreshing — otherwise the optimistic
         // removal races a refresh that re-reads the daemon list before the
         // kill lands and re-adds the row that was just removed.
@@ -1136,7 +1187,7 @@ export function ResourceUsageStatusSegment({
     // Why: optimistic removal so rows disappear immediately instead of waiting
     // for the next explicit daemon-side list refresh.
     const orphanIds = new Set(orphans.map((s) => s.id))
-    setSessions((prev) => prev.filter((s) => !orphanIds.has(s.id)))
+    setSessionInventory((prev) => removeSessionsFromInventory(prev, orphanIds))
     await Promise.allSettled(orphans.map((s) => window.api.pty.kill(s.id)))
     void refreshSessions()
   }, [sessions, resourceSessionBindings, workspaceSessionReady, refreshSessions])
@@ -1150,7 +1201,7 @@ export function ResourceUsageStatusSegment({
     // Why: optimistic removal — the kill X was on the row that's about to be
     // unmounted, so updating local state immediately avoids a flash where the
     // dialog closes but the killed row waits for the next list refresh.
-    setSessions((prev) => prev.filter((s) => s.id !== target.sessionId))
+    setSessionInventory((prev) => removeSessionFromInventory(prev, target.sessionId))
     try {
       await window.api.pty.kill(target.sessionId)
     } catch {
