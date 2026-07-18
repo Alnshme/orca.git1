@@ -995,16 +995,20 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
         return
       }
 
+      // Why: strip once so pending-refresh and percent-limit detection both
+      // survive ANSI-styled Codex TUI output (CodeRabbit: avoid raw-buffer match).
+      const clean = stripAnsi(output)
+
       if (
         sentStatus &&
         statusAttempts < MAX_STATUS_ATTEMPTS &&
-        STATUS_REFRESH_PENDING_RE.test(stripAnsi(output))
+        STATUS_REFRESH_PENDING_RE.test(clean)
       ) {
         scheduleStatusRetry()
       }
 
       // Check if we have parseable output
-      if (sentStatus && !settleTimer && (FIVE_HOUR_RE.test(output) || WEEKLY_RE.test(output))) {
+      if (sentStatus && !settleTimer && (FIVE_HOUR_RE.test(clean) || WEEKLY_RE.test(clean))) {
         // Why: after status text is parseable the TUI may continue streaming
         // chunks; one settle timer is enough to let the panel finish flushing.
         settleTimer = setTimeout(() => {
@@ -1016,8 +1020,9 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
           clearPtyTimers()
           cleanupHiddenRateLimitPty(term, termDisposables, { kill: true })
 
-          const clean = stripAnsi(output)
-          const { session, weekly } = parsePtyStatus(clean)
+          // Re-strip after the settle delay so trailing chunks are included.
+          const settledClean = stripAnsi(output)
+          const { session, weekly } = parsePtyStatus(settledClean)
 
           resolve({
             provider: 'codex',
@@ -1027,7 +1032,7 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
             error:
               session || weekly
                 ? null
-                : withMacTailscaleDnsHint('Failed to parse CLI output', clean),
+                : withMacTailscaleDnsHint('Failed to parse CLI output', settledClean),
             status: session || weekly ? 'ok' : 'error'
           })
         }, 500)
