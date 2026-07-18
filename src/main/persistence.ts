@@ -5738,6 +5738,14 @@ export class Store {
     this.setHostWorkspaceSession(resolved, session)
   }
 
+  removeWorkspaceSessionStateForWorktree(worktreeId: string, hostId?: string | null): void {
+    const session = removeWorkspaceSessionOwner(this.getWorkspaceSession(hostId), worktreeId)
+    if (session) {
+      // Host scoping matters because identical repo/path ids may exist on two servers.
+      this.setWorkspaceSession(session, hostId)
+    }
+  }
+
   /** Persist a non-'local' host partition. The PTY-binding race protections in
    *  setLocalWorkspaceSession only apply to the local daemon, so remote hosts
    *  take the lighter prune-and-store path. */
