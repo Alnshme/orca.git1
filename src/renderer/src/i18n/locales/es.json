@@ -6372,7 +6372,29 @@
           "serverDetails": "Detalles del servidor",
           "advertiseThisApp": "Anunciar esta app como servidor",
           "advertiseThisAppHelp": "Crea enlaces de acceso para que navegadores, clientes móviles u otro cliente de Orca se conecten a esta app en ejecución.",
-          "runtimeReachable": "{{value0}} está accesible."
+          "runtimeReachable": "{{value0}} está accesible.",
+          "importSettings": "Importar configuración local"
+        },
+        "RuntimeSettingsImportDialog": {
+          "loadFailed": "No se pudo comparar la configuración con este servidor.",
+          "success": "Configuración importada a {{value0}}.",
+          "applyFailed": "No se pudo importar la configuración a este servidor.",
+          "title": "Importar configuración a {{value0}}",
+          "description": "Previsualiza las preferencias portátiles de este equipo y elige cuáles debe adoptar el servidor vinculado.",
+          "security": "Nunca se incluyen cuentas, credenciales, secretos, rutas del equipo, historiales ni sesiones de integraciones.",
+          "comparing": "Comparando configuración…",
+          "retry": "Intentar de nuevo",
+          "matches": "Coincide",
+          "change": "1 cambio",
+          "changes": "{{value0}} cambios",
+          "cancel": "Cancelar",
+          "import": "Importar selección",
+          "appearance": "Apariencia",
+          "appearanceHelp": "Tema, fuentes, aspecto del terminal, diseño de diferencias y presentación de la barra lateral.",
+          "input": "Entrada y atajos",
+          "inputHelp": "Atajos de teclado, comportamiento del editor y preferencias de desplazamiento, ratón y pegado del terminal.",
+          "workflow": "Agentes y flujo de trabajo",
+          "workflowHelp": "Valores predeterminados de agentes, comportamiento de Git, vistas de tareas, caché de prompts y preferencias de pestañas."
         },
         "RuntimePairingGeneratedUrlRows": {
           "0495f68959": "Copiar {{value0}}"
@@ -8298,6 +8320,8 @@
               "baec27aa8f": "Conecte este navegador a un servidor Orca guardado.",
               "3517fb2ec0": "Servidores Orca remotos",
               "c6e5a03aa0": "dev box",
+              "importSettings": "importar configuración",
+              "syncSettings": "sincronizar configuración",
               "f1575f1e09": "cliente web",
               "81444c4102": "URL de emparejamiento",
               "104f4d7dbd": "emparejamiento",

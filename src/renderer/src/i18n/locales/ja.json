@@ -6394,7 +6394,29 @@
           "serverDetails": "サーバーの詳細",
           "advertiseThisApp": "このアプリをサーバーとして公開",
           "advertiseThisAppHelp": "ブラウザー、モバイルクライアント、または別の Orca クライアントがこの実行中のアプリへ接続できるように、アクセスリンクを作成します。",
-          "runtimeReachable": "{{value0}} に到達できます。"
+          "runtimeReachable": "{{value0}} に到達できます。",
+          "importSettings": "ローカル設定をインポート"
+        },
+        "RuntimeSettingsImportDialog": {
+          "loadFailed": "このサーバーと設定を比較できませんでした。",
+          "success": "設定を {{value0}} にインポートしました。",
+          "applyFailed": "このサーバーに設定をインポートできませんでした。",
+          "title": "{{value0}} に設定をインポート",
+          "description": "このマシンの移行可能な設定を確認し、接続先サーバーに適用する項目を選択します。",
+          "security": "アカウント、認証情報、シークレット、マシン固有のパス、履歴、連携セッションは含まれません。",
+          "comparing": "設定を比較中…",
+          "retry": "再試行",
+          "matches": "一致",
+          "change": "1 件の変更",
+          "changes": "{{value0}} 件の変更",
+          "cancel": "キャンセル",
+          "import": "選択項目をインポート",
+          "appearance": "外観",
+          "appearanceHelp": "テーマ、フォント、ターミナル表示、差分レイアウト、サイドバー表示。",
+          "input": "入力とショートカット",
+          "inputHelp": "キーボードショートカット、エディター動作、ターミナルのスクロール、マウス、貼り付け設定。",
+          "workflow": "エージェントとワークフロー",
+          "workflowHelp": "エージェントの既定値、Git の動作、タスクビュー、プロンプトキャッシュ、タブ設定。"
         },
         "RuntimePairingGeneratedUrlRows": {
           "0495f68959": "{{value0}}をコピー"
@@ -8320,6 +8342,8 @@
               "baec27aa8f": "このブラウザを保存された Orca サーバーに接続します。",
               "3517fb2ec0": "アクティブサーバー",
               "c6e5a03aa0": "開発ボックス",
+              "importSettings": "設定をインポート",
+              "syncSettings": "設定を同期",
               "f1575f1e09": "ウェブクライアント",
               "81444c4102": "ペアリングURL",
               "104f4d7dbd": "ペアリング",

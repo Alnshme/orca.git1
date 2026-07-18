@@ -6357,7 +6357,29 @@
           "serverDetails": "服务器详细信息",
           "advertiseThisApp": "将此应用作为服务器公布",
           "advertiseThisAppHelp": "创建访问链接，让浏览器、移动客户端或另一个 Orca 客户端连接回这个正在运行的应用。",
-          "runtimeReachable": "可连接到 {{value0}}。"
+          "runtimeReachable": "可连接到 {{value0}}。",
+          "importSettings": "导入本地设置"
+        },
+        "RuntimeSettingsImportDialog": {
+          "loadFailed": "无法将设置与此服务器进行比较。",
+          "success": "已将设置导入到 {{value0}}。",
+          "applyFailed": "无法将设置导入到此服务器。",
+          "title": "将设置导入到 {{value0}}",
+          "description": "预览此计算机上的可移植偏好设置，然后选择要让已连接服务器采用的内容。",
+          "security": "绝不会包含账户、凭据、密钥、特定于计算机的路径、历史记录或集成会话。",
+          "comparing": "正在比较设置…",
+          "retry": "重试",
+          "matches": "一致",
+          "change": "1 项更改",
+          "changes": "{{value0}} 项更改",
+          "cancel": "取消",
+          "import": "导入所选项",
+          "appearance": "外观",
+          "appearanceHelp": "主题、字体、终端视觉效果、差异布局和侧边栏显示。",
+          "input": "输入和快捷键",
+          "inputHelp": "键盘快捷键、编辑器行为，以及终端滚动、鼠标和粘贴偏好。",
+          "workflow": "代理和工作流",
+          "workflowHelp": "代理默认值、Git 行为、任务视图、提示缓存和标签页偏好。"
         },
         "RuntimePairingGeneratedUrlRows": {
           "0495f68959": "复制 {{value0}}"
@@ -8283,6 +8305,8 @@
               "baec27aa8f": "将此浏览器连接到已保存的 Orca 服务器。",
               "3517fb2ec0": "活动服务器",
               "c6e5a03aa0": "开发盒",
+              "importSettings": "导入设置",
+              "syncSettings": "同步设置",
               "f1575f1e09": "网络客户端",
               "81444c4102": "配对网址",
               "104f4d7dbd": "配对",

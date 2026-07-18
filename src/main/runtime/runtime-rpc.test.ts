@@ -1388,6 +1388,16 @@ describe('OrcaRuntimeRpcServer', () => {
     )
     await server['handleWebSocketMessage'](
       JSON.stringify({
+        id: 'req_portable_settings_forbidden',
+        method: 'settings.portable.apply',
+        deviceToken: mobile.token,
+        params: {}
+      }),
+      (response) => replies.push(JSON.parse(response) as Record<string, unknown>),
+      () => {}
+    )
+    await server['handleWebSocketMessage'](
+      JSON.stringify({
         id: 'req_github_projects',
         method: 'github.project.listAccessible',
         deviceToken: mobile.token,
@@ -2028,6 +2038,13 @@ describe('OrcaRuntimeRpcServer', () => {
     expect(replies).toContainEqual(expect.objectContaining({ id: 'req_allowed', ok: true }))
     expect(replies).toContainEqual(expect.objectContaining({ id: 'req_settings_get', ok: true }))
     expect(replies).toContainEqual(expect.objectContaining({ id: 'req_settings_update', ok: true }))
+    expect(replies).toContainEqual(
+      expect.objectContaining({
+        id: 'req_portable_settings_forbidden',
+        ok: false,
+        error: expect.objectContaining({ code: 'forbidden' })
+      })
+    )
     expect(replies).toContainEqual(expect.objectContaining({ id: 'req_github_projects', ok: true }))
     expect(replies).toContainEqual(
       expect.objectContaining({ id: 'req_project_issue_types', ok: true })

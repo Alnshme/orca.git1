@@ -6432,7 +6432,29 @@
           "serverDetails": "Server details",
           "advertiseThisApp": "Advertise this app as a server",
           "advertiseThisAppHelp": "Create access links for browsers, mobile clients, or another Orca client to connect back to this running app.",
-          "runtimeReachable": "{{value0}} is reachable."
+          "runtimeReachable": "{{value0}} is reachable.",
+          "importSettings": "Import local settings"
+        },
+        "RuntimeSettingsImportDialog": {
+          "loadFailed": "Could not compare settings with this server.",
+          "success": "Imported settings to {{value0}}.",
+          "applyFailed": "Could not import settings to this server.",
+          "title": "Import settings to {{value0}}",
+          "description": "Preview portable preferences from this machine, then choose what the linked server should adopt.",
+          "security": "Accounts, credentials, secrets, machine paths, histories, and integration sessions are never included.",
+          "comparing": "Comparing settings…",
+          "retry": "Try again",
+          "matches": "Matches",
+          "change": "1 change",
+          "changes": "{{value0}} changes",
+          "cancel": "Cancel",
+          "import": "Import selected",
+          "appearance": "Appearance",
+          "appearanceHelp": "Theme, fonts, terminal visuals, diff layout, and sidebar presentation.",
+          "input": "Input and shortcuts",
+          "inputHelp": "Keyboard shortcuts, editor behavior, terminal scrolling, mouse, and paste preferences.",
+          "workflow": "Agents and workflow",
+          "workflowHelp": "Agent defaults, Git behavior, task views, prompt cache, and tab preferences."
         },
         "RuntimePairingGeneratedUrlRows": {
           "0495f68959": "Copy {{value0}}"
@@ -8358,6 +8380,8 @@
               "baec27aa8f": "Connect this browser to a saved Orca server.",
               "3517fb2ec0": "Active Server",
               "c6e5a03aa0": "dev box",
+              "importSettings": "import settings",
+              "syncSettings": "sync settings",
               "f1575f1e09": "web client",
               "81444c4102": "pairing url",
               "104f4d7dbd": "pairing",
