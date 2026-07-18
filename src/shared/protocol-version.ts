@@ -49,6 +49,9 @@ export const TERMINAL_QUERY_REPLY_INPUT_RUNTIME_CAPABILITY =
 export const WORKTREE_CREATE_IDEMPOTENCY_RUNTIME_CAPABILITY =
   'worktree.create-idempotency.v1' as const
 export const PORTABLE_SETTINGS_RUNTIME_CAPABILITY = 'settings.portable-sync.v1' as const
+// Why: optional one-shot remote install of allowlisted agent CLIs (not continuous
+// settings sync). Older servers omit this capability so the client hides the UI.
+export const AGENTS_CLI_INSTALL_RUNTIME_CAPABILITY = 'agents.cli-install.v1' as const
 
 export const RUNTIME_CAPABILITIES = [
   'runtime.status.compat.v1',
@@ -67,7 +70,8 @@ export const RUNTIME_CAPABILITIES = [
   AI_VAULT_RUNTIME_CAPABILITY,
   TERMINAL_QUERY_REPLY_INPUT_RUNTIME_CAPABILITY,
   WORKTREE_CREATE_IDEMPOTENCY_RUNTIME_CAPABILITY,
-  PORTABLE_SETTINGS_RUNTIME_CAPABILITY
+  PORTABLE_SETTINGS_RUNTIME_CAPABILITY,
+  AGENTS_CLI_INSTALL_RUNTIME_CAPABILITY
 ] as const
 
 export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES)[number] | (string & {})
