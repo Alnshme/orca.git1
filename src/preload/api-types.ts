@@ -9,6 +9,7 @@ import type {
   HostedReviewProvider
 } from '../shared/hosted-review'
 import type { NativeFileDropPayload } from '../shared/native-file-drop'
+import type { GitHubRepositoryCatalogItem } from '../shared/github-repository-catalog'
 import type {
   TerminalTabCloseRequest,
   TerminalTabCloseResponse
@@ -1501,6 +1502,7 @@ export type PreloadApi = {
   export: ExportApi
   gh: {
     viewer: () => Promise<GitHubViewer | null>
+    listRepositories: () => Promise<GitHubRepositoryCatalogItem[]>
     repoSlug: (args: {
       repoPath: string
       repoId?: string

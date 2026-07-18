@@ -2434,6 +2434,7 @@ describe('web GitHub preload API', () => {
         'listLabels',
         'listLabelsBySlug',
         'listProjectViews',
+        'listRepositories',
         'listWorkItems',
         'mergePR',
         'notifyWorkItemMutated',
@@ -2510,6 +2511,11 @@ describe('web GitHub preload API', () => {
       expectedMethod: string
       expectedParams: unknown
     }[] = [
+      {
+        key: 'listRepositories',
+        expectedMethod: 'github.listRepositories',
+        expectedParams: undefined
+      },
       {
         key: 'repoSlug',
         args: { repoPath },
