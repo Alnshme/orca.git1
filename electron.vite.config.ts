@@ -165,6 +165,40 @@ function createStartupDiagnosticsBootstrapPlugin() {
   }
 }
 
+const DIAGNOSTICS_CHANNEL_SHIM = resolve('src/renderer/src/shims/diagnostics-channel.ts')
+// Why: rollup transform rewrite needs a stable absolute path with forward slashes.
+const DIAGNOSTICS_CHANNEL_SHIM_IMPORT = DIAGNOSTICS_CHANNEL_SHIM.replace(/\\/g, '/')
+
+// Why: Vite externalizes `node:*` to `__vite-browser-external` (no `channel`) for
+// browser builds, which whitescreens the app and fails production when
+// @xterm/addon-ligatures → lru-cache@11 loads. Alias alone is not enough; rewrite
+// the import strings and resolve the bare ids before Vite's externalizer.
+function createDiagnosticsChannelShimPlugin() {
+  return {
+    name: 'orca-diagnostics-channel-shim',
+    enforce: 'pre' as const,
+    resolveId(id: string) {
+      if (id === 'node:diagnostics_channel' || id === 'diagnostics_channel') {
+        return DIAGNOSTICS_CHANNEL_SHIM
+      }
+      return null
+    },
+    transform(code: string, id: string) {
+      if (!id.includes('@xterm/addon-ligatures') && !id.includes('lru-cache')) {
+        return null
+      }
+      if (!code.includes('diagnostics_channel')) {
+        return null
+      }
+      const next = code
+        .replaceAll('node:diagnostics_channel', DIAGNOSTICS_CHANNEL_SHIM_IMPORT)
+        .replaceAll("'diagnostics_channel'", `'${DIAGNOSTICS_CHANNEL_SHIM_IMPORT}'`)
+        .replaceAll('"diagnostics_channel"', `"${DIAGNOSTICS_CHANNEL_SHIM_IMPORT}"`)
+      return next === code ? null : { code: next, map: null }
+    }
+  }
+}
+
 export default defineConfig({
   main: {
     build: {
@@ -224,10 +258,21 @@ export default defineConfig({
     resolve: {
       alias: {
         '@renderer': resolve('src/renderer/src'),
-        '@': resolve('src/renderer/src')
+        '@': resolve('src/renderer/src'),
+        // Why: keep alias + plugin so both dep prebundle and Rollup resolve the shim.
+        'node:diagnostics_channel': DIAGNOSTICS_CHANNEL_SHIM,
+        diagnostics_channel: DIAGNOSTICS_CHANNEL_SHIM
       }
     },
-    plugins: [react(), tailwindcss()],
+    plugins: [createDiagnosticsChannelShimPlugin(), react(), tailwindcss()],
+    optimizeDeps: {
+      esbuildOptions: {
+        alias: {
+          'node:diagnostics_channel': DIAGNOSTICS_CHANNEL_SHIM,
+          diagnostics_channel: DIAGNOSTICS_CHANNEL_SHIM
+        }
+      }
+    },
     worker: {
       format: 'es'
     }

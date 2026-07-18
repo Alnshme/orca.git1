@@ -1176,7 +1176,13 @@ export function ProviderSegment({
   const isStale = p.status === 'error'
 
   if (p.buckets && p.buckets.length > 0) {
-    const visibleBuckets = p.buckets.filter((b) => STATUS_BAR_BUCKET_NAMES.has(b.name))
+    // Why: Antigravity buckets are Claude/Gemini × 5h/weekly, not Gemini Pro/Flash.
+    // Compact mode keeps only the 5h family chips so four windows do not crowd the bar.
+    const antigravityBuckets = p.buckets.filter((b) => (compact ? b.windowMinutes === 300 : true))
+    const visibleBuckets =
+      p.provider === 'antigravity'
+        ? antigravityBuckets
+        : p.buckets.filter((b) => STATUS_BAR_BUCKET_NAMES.has(b.name))
     return (
       <span className="inline-flex items-center gap-1.5">
         <ProviderIcon provider={provider} />
@@ -1975,11 +1981,8 @@ function StatusBarInner({ floatingTerminalOpen }: StatusBarProps): React.JSX.Ele
   // usage snapshots hydrate, fail, or temporarily report unavailable.
   // Detection-gating (see status-bar-agent-gating) additionally hides per-CLI
   // bars when the agent isn't installed on PATH.
-  // Why: Antigravity usage has no separate persisted credential. A checked
-  // status item plus detected CLI is the durable signal that the user wants
-  // its usage slot visible while the first snapshot is still pending. The
-  // visibility module additionally requires geminiCliOAuthEnabled (already in
-  // settings) because the snapshot mirrors the Gemini fetch.
+  // Why: kept for settings shape compatibility; durable visibility uses
+  // antigravityAuthConfigured (Credential Manager), not the checked item alone.
   const antigravityUsageConfigured =
     statusBarItems.includes('antigravity') &&
     isStatusBarItemAvailable('antigravity', detectedAgentIds)
@@ -1988,6 +1991,7 @@ function StatusBarInner({ floatingTerminalOpen }: StatusBarProps): React.JSX.Ele
   const usageSettings = {
     ...settings,
     antigravityUsageConfigured,
+    antigravityAuthConfigured: rateLimits.antigravityAuthConfigured,
     minimaxCookieConfigured: rateLimits.minimaxCookieConfigured,
     grokAuthConfigured: rateLimits.grokAuthConfigured
   }
@@ -2014,10 +2018,9 @@ function StatusBarInner({ floatingTerminalOpen }: StatusBarProps): React.JSX.Ele
     visibleKimi !== null &&
     statusBarItems.includes('kimi') &&
     isStatusBarItemAvailable('kimi', detectedAgentIds)
-  const showAntigravity =
-    visibleAntigravity !== null &&
-    statusBarItems.includes('antigravity') &&
-    isStatusBarItemAvailable('antigravity', detectedAgentIds)
+  // Why: Antigravity usage is Credential Manager auth, not PATH — same as MiniMax.
+  // CLI detection still gates the settings toggle, not the usage meter itself.
+  const showAntigravity = visibleAntigravity !== null && statusBarItems.includes('antigravity')
   // Why: MiniMax is a cookie-auth provider, not a CLI on PATH, so detection-gating
   // doesn't apply (same rationale as OpenCode Go below).
   const showMiniMax = visibleMiniMax !== null && statusBarItems.includes('minimax')
