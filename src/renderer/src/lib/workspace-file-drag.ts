@@ -33,6 +33,10 @@ export function encodeWorkspaceFilePaths(paths: readonly string[]): string {
   return paths.length === 1 ? paths[0] : JSON.stringify(paths)
 }
 
+export function formatWorkspaceFilePathsForChat(paths: readonly string[]): string {
+  return paths.join('\n')
+}
+
 export function decodeWorkspaceFilePaths(data: string): string[] {
   const result = decodeWorkspaceFilePathPayload(data)
   return result.status === 'accepted' ? result.paths : []

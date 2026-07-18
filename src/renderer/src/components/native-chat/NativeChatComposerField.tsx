@@ -1,4 +1,9 @@
-import type { ClipboardEventHandler, KeyboardEventHandler, RefObject } from 'react'
+import type {
+  ClipboardEventHandler,
+  DragEventHandler,
+  KeyboardEventHandler,
+  RefObject
+} from 'react'
 import { Image as ImageIcon, ImageOff, X } from 'lucide-react'
 import { translate } from '@/i18n/i18n'
 import { cn } from '@/lib/utils'
@@ -39,6 +44,8 @@ export type NativeChatComposerFieldProps = {
   onTextareaSelect: (element: HTMLTextAreaElement) => void
   onKeyDown: KeyboardEventHandler<HTMLTextAreaElement>
   onPaste: ClipboardEventHandler<HTMLTextAreaElement>
+  onDragOver: DragEventHandler<HTMLDivElement>
+  onDrop: DragEventHandler<HTMLDivElement>
   onChooseSlash: (command: SlashCommandSuggestion) => void
   onAcceptMention: () => void
   onChooseSkill: (skill: DiscoveredSkill) => void
@@ -78,6 +85,8 @@ export function NativeChatComposerField({
   onTextareaSelect,
   onKeyDown,
   onPaste,
+  onDragOver,
+  onDrop,
   onChooseSlash,
   onAcceptMention,
   onChooseSkill,
@@ -121,6 +130,8 @@ export function NativeChatComposerField({
           ) : null}
           <div
             data-native-file-drop-target={NATIVE_FILE_DROP_TARGET.composer}
+            onDragOver={onDragOver}
+            onDrop={onDrop}
             className={cn(
               // Why: always-on hairline (token-level border, not focus ring) —
               // no focus/click border flash. The box is a container, not a

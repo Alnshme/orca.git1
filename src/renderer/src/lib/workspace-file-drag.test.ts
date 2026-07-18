@@ -5,6 +5,7 @@ import {
   WORKSPACE_FILE_PATHS_MIME,
   WORKSPACE_FILE_PATH_MIME,
   encodeWorkspaceFilePaths,
+  formatWorkspaceFilePathsForChat,
   readWorkspaceFileDragPaths
 } from './workspace-file-drag'
 
@@ -29,6 +30,17 @@ class FakeDataTransfer {
 }
 
 describe('workspace file drag payloads', () => {
+  it('preserves full paths when inserting dragged workspaces into chat', () => {
+    expect(
+      formatWorkspaceFilePathsForChat([
+        'C:/Users/muham/Masaüstü/KOHORT_TABLOLARI.md',
+        'C:/Users/muham/Masaüstü/Folder With Spaces'
+      ])
+    ).toBe(
+      'C:/Users/muham/Masaüstü/KOHORT_TABLOLARI.md\nC:/Users/muham/Masaüstü/Folder With Spaces'
+    )
+  })
+
   it('round-trips bounded multi-path payloads and removes nested duplicates', () => {
     const transfer = new FakeDataTransfer()
     transfer.setData(
