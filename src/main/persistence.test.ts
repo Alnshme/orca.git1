@@ -4735,6 +4735,20 @@ describe('Store', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 
+  it('restores an exact settings snapshot without reapplying companion mutations', async () => {
+    const store = await createStore()
+    store.updateSettings({ agentYoloDefaultsMigrated: false })
+    const snapshot = structuredClone(store.getSettings())
+
+    store.updateSettings({ agentDefaultArgs: { claude: '--side-effect' } })
+    expect(store.getSettings().agentYoloDefaultsMigrated).toBe(true)
+
+    store.restoreSettingsSnapshot(snapshot)
+
+    expect(store.getSettings()).toEqual(snapshot)
+    expect(store.getSettings().agentYoloDefaultsMigrated).toBe(false)
+  })
+
   it('does not notify settings listeners unless requested by the producer', async () => {
     const store = await createStore()
     const listener = vi.fn()

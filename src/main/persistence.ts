@@ -17,6 +17,7 @@ import { writeFile, rename, mkdir, rm, copyFile } from 'node:fs/promises'
 import { join, dirname, isAbsolute, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type {
   Automation,
   AutomationCreateInput,
@@ -5439,6 +5440,27 @@ export class Store {
     }
     if (options.notifyListeners === true && Object.keys(changedUpdates).length > 0) {
       this.notifySettingsChanged(changedUpdates, options.originWebContentsId)
+    }
+    return this.state.settings
+  }
+
+  restoreSettingsSnapshot(
+    snapshot: GlobalSettings,
+    options: { notifyListeners?: boolean; originWebContentsId?: number } = {}
+  ): GlobalSettings {
+    const previousSettings = this.state.settings
+    // Why: rollback snapshots originate inside this Store and must bypass write-time
+    // companion mutations so a cross-file transaction restores the exact prior state.
+    this.state.settings = structuredClone(snapshot)
+    this.scheduleSave()
+    const restoredUpdates = {} as Partial<GlobalSettings> & Record<string, unknown>
+    for (const key of Object.keys(snapshot) as (keyof GlobalSettings)[]) {
+      if (!isDeepStrictEqual(previousSettings[key], this.state.settings[key])) {
+        restoredUpdates[String(key)] = this.state.settings[key]
+      }
+    }
+    if (options.notifyListeners === true && Object.keys(restoredUpdates).length > 0) {
+      this.notifySettingsChanged(restoredUpdates, options.originWebContentsId)
     }
     return this.state.settings
   }
