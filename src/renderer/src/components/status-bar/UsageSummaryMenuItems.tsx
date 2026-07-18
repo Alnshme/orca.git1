@@ -22,7 +22,7 @@ import {
 function segmentText(segment: UsageSummarySegment, display: UsagePercentageDisplay): string {
   const pct = formatUsagePercentageLabel(segment.usedPct, display)
   if (segment.name) {
-    return `${segment.name} ${pct}`
+    return `${segment.name} ${pct} ${formatRateLimitWindowChipLabel({ windowMinutes: segment.windowMinutes, resetsAt: segment.resetsAt })}`
   }
   // Why: Fable keeps its name label; other windows share the bar's chip
   // formatter — countdown when resetsAt is known, else the window-duration
@@ -89,9 +89,13 @@ function UsageSummaryInline({
           <span className="whitespace-nowrap">{segmentText(segment, display)}</span>
         </React.Fragment>
       ))}
-      {/* Why: same stale-data marker the bar meters use for error-with-data. */}
+      {/* Why: same stale-data marker the bar meters use for error-with-data,
+          plus screen-reader text so the state isn't visual-only. */}
       {provider.status === 'error' && (
-        <AlertTriangle className="size-2.5 text-muted-foreground/80" />
+        <>
+          <span className="sr-only">{getProviderUsageStatusLabel(provider)}</span>
+          <AlertTriangle aria-hidden className="size-2.5 text-muted-foreground/80" />
+        </>
       )}
     </span>
   )

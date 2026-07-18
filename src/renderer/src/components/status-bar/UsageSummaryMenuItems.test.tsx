@@ -265,7 +265,7 @@ describe('UsageSummaryMenuItems', () => {
       })
     ])
 
-    expect(markup).toContain('Pro 40% used')
+    expect(markup).toContain('Pro 40% used 5h')
   })
 
   it('renders unconfigured providers as plain toggle rows without stats', async () => {
@@ -316,6 +316,9 @@ describe('UsageSummaryMenuItems', () => {
     ])
 
     expect(markup).toContain('5% used 5h')
+    // Stale state is exposed as screen-reader text, not just the icon.
+    expect(markup).toContain('sr-only')
+    expect(markup).toContain('Refresh failed')
     expect(markup).toContain('size-2.5')
   })
 

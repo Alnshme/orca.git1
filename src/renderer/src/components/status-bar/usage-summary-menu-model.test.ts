@@ -123,7 +123,7 @@ describe('getUsageSummaryMenuRows', () => {
     expect(codex).toMatchObject({ pinned: true, provider: null })
   })
 
-  it('keeps CLI-gated providers hidden when PATH detection has not found the agent', () => {
+  it('keeps configured providers listed even when PATH detection misses the CLI', () => {
     const rows = getUsageSummaryMenuRows({
       rateLimits: {
         ...emptyRateLimits(),
@@ -135,8 +135,21 @@ describe('getUsageSummaryMenuRows', () => {
       detectedAgentIds: []
     })
 
-    // Cookie/web providers (OpenCode Go, MiniMax) are not CLI-gated, so they
-    // stay listed; CLI providers (Claude etc.) are hidden until detected.
+    // The menu is an on-demand lookup: configured Claude stays summarized
+    // despite the missing CLI, alongside the ungated cookie/web providers.
+    expect(rows.map((row) => row.providerId)).toEqual(['claude', 'opencode-go', 'minimax'])
+  })
+
+  it('hides only unconfigured rows for CLI providers missing from PATH', () => {
+    const rows = getUsageSummaryMenuRows({
+      rateLimits: emptyRateLimits(),
+      settings: usageSettings(),
+      statusBarItems: ['claude'] as StatusBarItem[],
+      detectedAgentIds: []
+    })
+
+    // Unconfigured CLI providers (Claude, Codex, …) would be dead toggles, so
+    // PATH gating still trims them; cookie/web providers are never gated.
     expect(rows.map((row) => row.providerId)).toEqual(['opencode-go', 'minimax'])
   })
 

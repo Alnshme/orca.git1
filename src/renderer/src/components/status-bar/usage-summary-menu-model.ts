@@ -36,8 +36,10 @@ export type UsageSummaryMenuRow = {
  * original plain menu), and *configured* providers additionally carry their
  * snapshot so the row can show an inline usage summary — pinned or not. That
  * keeps the bar minimal while right-click still answers "how are all my
- * agents doing". CLI-backed providers stay PATH-detection gated like their
- * bar meters.
+ * agents doing". PATH gating only trims unconfigured rows: the bar
+ * self-prunes missing CLIs because it's always-on surface noise, but the
+ * menu is an on-demand lookup, so a configured provider stays summarized
+ * even when its CLI isn't detected.
  */
 export function getUsageSummaryMenuRows(args: {
   rateLimits: Record<UsageSummaryProviderId, ProviderRateLimits | null>
@@ -48,12 +50,16 @@ export function getUsageSummaryMenuRows(args: {
   const { rateLimits, settings, statusBarItems, detectedAgentIds } = args
   const rows: UsageSummaryMenuRow[] = []
   for (const providerId of USAGE_SUMMARY_PROVIDER_ORDER) {
-    if (!isStatusBarItemAvailable(providerId as StatusBarItem, detectedAgentIds)) {
+    const provider = getVisibleUsageProvider(providerId, rateLimits[providerId] ?? null, settings)
+    if (
+      provider === null &&
+      !isStatusBarItemAvailable(providerId as StatusBarItem, detectedAgentIds)
+    ) {
       continue
     }
     rows.push({
       providerId,
-      provider: getVisibleUsageProvider(providerId, rateLimits[providerId] ?? null, settings),
+      provider,
       pinned: statusBarItems.includes(providerId as StatusBarItem)
     })
   }
