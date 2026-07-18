@@ -65,6 +65,11 @@ function listPublicRuntimeEnvironments(): PublicKnownRuntimeEnvironment[] {
   return listEnvironments(getUserDataPath()).map(redactRuntimeEnvironment)
 }
 
+/**
+ * Registers the runtime-environment IPC handlers. `getLocalRuntimePublicKeyB64`
+ * supplies this server's RPC E2EE public key so pairing rejects codes that
+ * point back at this server.
+ */
 export function registerRuntimeEnvironmentHandlers(
   store: Store,
   getLocalRuntimePublicKeyB64: () => string | null = () => null

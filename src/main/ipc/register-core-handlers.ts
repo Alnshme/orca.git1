@@ -88,6 +88,10 @@ type CoreHandlerLifecycleOptions = {
   getLocalRuntimePublicKeyB64?: () => string | null
 }
 
+/**
+ * Registers every main-process IPC handler group exactly once, wiring shared
+ * services and lifecycle callbacks into the individual register functions.
+ */
 export function registerCoreHandlers(
   store: Store,
   runtime: OrcaRuntimeService,

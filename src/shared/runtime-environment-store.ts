@@ -36,6 +36,11 @@ export function listEnvironments(userDataPath: string): KnownRuntimeEnvironment[
   return readEnvironmentStore(userDataPath).environments
 }
 
+/**
+ * Parses a pairing code and persists the offered server as a known remote
+ * environment. Throws when the code is invalid, the name is taken, or the
+ * offer identifies this server itself (`localRuntimePublicKeyB64`).
+ */
 export function addEnvironmentFromPairingCode(
   userDataPath: string,
   args: {
@@ -91,6 +96,11 @@ export function addEnvironmentFromPairingCode(
   return environment
 }
 
+/**
+ * Compares two base64 pairing public keys after decode/re-encode
+ * normalization, so padding or whitespace differences cannot defeat the
+ * self-pairing check. Malformed keys never match.
+ */
 function pairingPublicKeysMatch(left: string, right: string): boolean {
   try {
     return (
