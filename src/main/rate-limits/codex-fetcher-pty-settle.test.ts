@@ -76,4 +76,78 @@ describe('fetchCodexRateLimits PTY settle timers', () => {
       status: 'ok'
     })
   })
+
+  it('retries /status once when Codex reports an async refresh-pending panel', async () => {
+    const ptyHandlers: { onData?: (data: string) => void } = {}
+    const writeMock = vi.fn()
+
+    childSpawnMock.mockImplementation(() => {
+      throw new Error('rpc unavailable')
+    })
+    ptySpawnMock.mockReturnValue({
+      onData: vi.fn((callback) => {
+        ptyHandlers.onData = callback
+        return makeDisposable()
+      }),
+      onExit: vi.fn(() => makeDisposable()),
+      write: writeMock,
+      kill: vi.fn()
+    })
+
+    const resultPromise = fetchCodexRateLimits()
+    await vi.advanceTimersByTimeAsync(0)
+
+    const onPtyData = ptyHandlers.onData
+    if (!onPtyData) {
+      throw new Error('PTY data handler was not registered')
+    }
+
+    onPtyData('>')
+    expect(writeMock).toHaveBeenCalledWith('/status\r')
+
+    onPtyData('Limits: refresh requested; run /status again shortly.\n')
+    await vi.advanceTimersByTimeAsync(750)
+
+    expect(writeMock).toHaveBeenCalledTimes(2)
+    expect(writeMock).toHaveBeenLastCalledWith('/status\r')
+
+    onPtyData('5h limit: 41%\nWeekly limit: 9%\n')
+    await vi.advanceTimersByTimeAsync(500)
+
+    await expect(resultPromise).resolves.toMatchObject({
+      session: { usedPercent: 41 },
+      weekly: { usedPercent: 9 },
+      status: 'ok',
+      error: null
+    })
+  })
+
+  it('reports a pending-refresh error instead of a generic PTY timeout', async () => {
+    const ptyHandlers: { onData?: (data: string) => void } = {}
+
+    childSpawnMock.mockImplementation(() => {
+      throw new Error('rpc unavailable')
+    })
+    ptySpawnMock.mockReturnValue({
+      onData: vi.fn((callback) => {
+        ptyHandlers.onData = callback
+        return makeDisposable()
+      }),
+      onExit: vi.fn(() => makeDisposable()),
+      write: vi.fn(),
+      kill: vi.fn()
+    })
+
+    const resultPromise = fetchCodexRateLimits()
+    await vi.advanceTimersByTimeAsync(0)
+
+    ptyHandlers.onData?.('>')
+    ptyHandlers.onData?.('Limits: refresh requested; run /status again shortly.\n')
+    await vi.advanceTimersByTimeAsync(15_000)
+
+    await expect(resultPromise).resolves.toMatchObject({
+      status: 'error',
+      error: 'Codex usage refresh still pending — try again shortly'
+    })
+  })
 })
