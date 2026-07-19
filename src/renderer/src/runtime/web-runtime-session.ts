@@ -6,6 +6,7 @@ import type {
   RuntimeMobileSessionTabMove,
   RuntimeMobileSessionTabMoveResult,
   RuntimeMobileSessionTabsResult,
+  RuntimeSessionTabCloseReason,
   RuntimeTerminalClose,
   RuntimeTerminalSplit
 } from '../../../shared/runtime-types'
@@ -331,6 +332,7 @@ export async function closeWebRuntimeSessionTab(args: {
   worktreeId: string
   tabId: string
   environmentId?: string | null
+  reason?: RuntimeSessionTabCloseReason
 }): Promise<boolean> {
   return callWebRuntimeSessionTabMethod('session.tabs.close', args)
 }
@@ -442,6 +444,7 @@ async function callWebRuntimeSessionTabMethod(
     worktreeId: string
     tabId: string
     environmentId?: string | null
+    reason?: RuntimeSessionTabCloseReason
   }
 ): Promise<boolean> {
   const environmentId =
@@ -482,7 +485,10 @@ async function callWebRuntimeSessionTabMethod(
       method,
       params: {
         worktree: toRuntimeWorktreeSelector(args.worktreeId),
-        tabId: hostTabId
+        tabId: hostTabId,
+        // Why: the host gates non-user close reasons on its own PTY liveness;
+        // older hosts strip the unknown field and keep legacy behavior.
+        ...(method === 'session.tabs.close' && args.reason ? { reason: args.reason } : {})
       },
       timeoutMs: 15_000
     })

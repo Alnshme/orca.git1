@@ -129,7 +129,11 @@ export function closeTerminalTab(
     void closeWebRuntimeSessionTab({
       worktreeId: owningWorktreeId,
       tabId: hostBackedTabId,
-      environmentId: runtimeEnvironmentId
+      environmentId: runtimeEnvironmentId,
+      // Why: carry the close reason so the host can refuse a lifecycle echo
+      // ('pty-exit'/'cleanup') whose PTY it still sees alive. The echo itself
+      // must still be sent for every reason (see the comment above).
+      ...(options?.reason ? { reason: options.reason } : {})
     })
     options?.onClosed?.()
     return
@@ -218,7 +222,8 @@ export function closeOtherTerminalTabs(tabId: string, activeWorktreeId: string |
         void closeWebRuntimeSessionTab({
           worktreeId: activeWorktreeId,
           tabId: tab.id,
-          environmentId: runtimeEnvironmentId
+          environmentId: runtimeEnvironmentId,
+          reason: 'user'
         })
       } else {
         state.closeTab(tab.id)
@@ -261,7 +266,8 @@ export function closeTerminalTabsToRight(tabId: string, activeWorktreeId: string
         void closeWebRuntimeSessionTab({
           worktreeId: activeWorktreeId,
           tabId: id,
-          environmentId: runtimeEnvironmentId
+          environmentId: runtimeEnvironmentId,
+          reason: 'user'
         })
       } else {
         state.closeTab(id)

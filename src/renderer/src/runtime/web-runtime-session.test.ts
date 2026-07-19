@@ -874,6 +874,53 @@ describe('web runtime session tab actions', () => {
     })
     expect(mocks.applyFreshWebSessionTabsSnapshot).toHaveBeenCalled()
   })
+
+  it('sends the typed close reason on the wire and omits it when absent', async () => {
+    const runtimeCall = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'close-1', ok: true, result: {} })
+      .mockResolvedValueOnce({ id: 'list-1', ok: true, result: makeSnapshot() })
+      .mockResolvedValueOnce({ id: 'close-2', ok: true, result: {} })
+      .mockResolvedValueOnce({ id: 'list-2', ok: true, result: makeSnapshot() })
+
+    vi.stubGlobal('window', {
+      api: {
+        runtimeEnvironments: {
+          call: runtimeCall
+        }
+      }
+    })
+
+    await expect(
+      closeWebRuntimeSessionTab({
+        worktreeId: WORKTREE_ID,
+        tabId: 'local-browser-unified',
+        reason: 'pty-exit'
+      })
+    ).resolves.toBe(true)
+    await expect(
+      closeWebRuntimeSessionTab({
+        worktreeId: WORKTREE_ID,
+        tabId: 'local-browser-unified'
+      })
+    ).resolves.toBe(true)
+
+    expect(runtimeCall).toHaveBeenNthCalledWith(1, {
+      selector: ENVIRONMENT_ID,
+      method: 'session.tabs.close',
+      params: {
+        worktree: `id:${WORKTREE_ID}`,
+        tabId: 'host-browser-unified',
+        reason: 'pty-exit'
+      },
+      timeoutMs: 15_000
+    })
+    // Why: a reasonless close must stay reasonless — old hosts strip unknown
+    // fields, but the client must not invent an explicit-close claim either.
+    const reasonlessParams = runtimeCall.mock.calls[2]?.[0]?.params as Record<string, unknown>
+    expect(reasonlessParams).toMatchObject({ tabId: 'host-browser-unified' })
+    expect('reason' in reasonlessParams).toBe(false)
+  })
 })
 
 describe('splitWebRuntimeTerminal', () => {
