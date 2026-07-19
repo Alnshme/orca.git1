@@ -21627,34 +21627,37 @@ describe('OrcaRuntimeService', () => {
       return { runtime, getSession, kill, closeTerminal, closeTerminalTab }
     }
 
-    it('refuses a pty-exit echoed close while the PTY is live and republishes the snapshot', async () => {
-      const { runtime, getSession, kill, closeTerminal, closeTerminalTab } =
-        makeAdoptedLiveTabRuntime()
-      const before = await runtime.listMobileSessionTabs(`id:${TEST_WORKTREE_ID}`)
-      const events: { worktree: string; snapshotVersion: number; tabs: unknown[] }[] = []
-      const unsubscribe = runtime.onMobileSessionTabsChanged((snapshot) => events.push(snapshot))
+    it.each(['pty-exit', 'cleanup'] as const)(
+      'refuses a %s echoed close while the PTY is live and republishes the snapshot',
+      async (reason) => {
+        const { runtime, getSession, kill, closeTerminal, closeTerminalTab } =
+          makeAdoptedLiveTabRuntime()
+        const before = await runtime.listMobileSessionTabs(`id:${TEST_WORKTREE_ID}`)
+        const events: { worktree: string; snapshotVersion: number; tabs: unknown[] }[] = []
+        const unsubscribe = runtime.onMobileSessionTabsChanged((snapshot) => events.push(snapshot))
 
-      const result = await runtime.closeMobileSessionTab(`id:${TEST_WORKTREE_ID}`, 'host-tab', {
-        reason: 'pty-exit'
-      })
+        const result = await runtime.closeMobileSessionTab(`id:${TEST_WORKTREE_ID}`, 'host-tab', {
+          reason
+        })
 
-      unsubscribe()
-      // No destructive branch may run: no PTY kill, no renderer close relay.
-      expect(result).toEqual({ closed: true })
-      expect(kill).not.toHaveBeenCalled()
-      expect(closeTerminalTab).not.toHaveBeenCalled()
-      expect(closeTerminal).not.toHaveBeenCalled()
-      expect(getSession().tabsByWorktree[TEST_WORKTREE_ID]).toHaveLength(1)
-      // The snapshot is republished (version bumped) so the echoing client
-      // re-adds and re-attaches the still-live tab.
-      const republished = events.filter((event) => event.worktree === TEST_WORKTREE_ID)
-      expect(republished.length).toBeGreaterThan(0)
-      const last = republished.at(-1)!
-      expect(last.snapshotVersion).toBeGreaterThan(before.snapshotVersion)
-      expect(
-        last.tabs.some((tab) => (tab as { parentTabId?: string }).parentTabId === 'host-tab')
-      ).toBe(true)
-    })
+        unsubscribe()
+        // No destructive branch may run: no PTY kill, no renderer close relay.
+        expect(result).toEqual({ closed: true, refused: true })
+        expect(kill).not.toHaveBeenCalled()
+        expect(closeTerminalTab).not.toHaveBeenCalled()
+        expect(closeTerminal).not.toHaveBeenCalled()
+        expect(getSession().tabsByWorktree[TEST_WORKTREE_ID]).toHaveLength(1)
+        // The snapshot is republished (version bumped) so the echoing client
+        // re-adds and re-attaches the still-live tab.
+        const republished = events.filter((event) => event.worktree === TEST_WORKTREE_ID)
+        expect(republished.length).toBeGreaterThan(0)
+        const last = republished.at(-1)!
+        expect(last.snapshotVersion).toBeGreaterThan(before.snapshotVersion)
+        expect(
+          last.tabs.some((tab) => (tab as { parentTabId?: string }).parentTabId === 'host-tab')
+        ).toBe(true)
+      }
+    )
 
     it('keeps an explicit user close destructive while the PTY is live', async () => {
       const { runtime, closeTerminalTab } = makeAdoptedLiveTabRuntime()
@@ -21774,6 +21777,30 @@ describe('OrcaRuntimeService', () => {
       expect(kill).not.toHaveBeenCalledWith('serve-left')
     })
 
+    it('refuses without republishing when the echoed leaf is dead but a sibling is live', async () => {
+      // Why: the only reachable close path for a single leaf destroys the whole
+      // parent (live sibling included), so the close must be refused — but a
+      // republish would re-add the dead leaf on the echoing client and feed a
+      // refuse→republish→re-echo loop.
+      const { runtime, getSession, kill, closeTerminal } = makeSplitLeafRuntime()
+      runtime.onPtyExit('serve-right', 0)
+      const events: { worktree: string }[] = []
+      const unsubscribe = runtime.onMobileSessionTabsChanged((snapshot) => events.push(snapshot))
+
+      const result = await runtime.closeMobileSessionTab(
+        `id:${TEST_WORKTREE_ID}`,
+        `host-tab::${HEADLESS_SECOND_LEAF_ID}`,
+        { reason: 'pty-exit' }
+      )
+
+      unsubscribe()
+      expect(result).toEqual({ closed: true, refused: true })
+      expect(kill).not.toHaveBeenCalled()
+      expect(closeTerminal).not.toHaveBeenCalled()
+      expect(getSession().tabsByWorktree[TEST_WORKTREE_ID]).toHaveLength(1)
+      expect(events.filter((event) => event.worktree === TEST_WORKTREE_ID)).toEqual([])
+    })
+
     it('refuses a pty-exit echoed close of a runtime-owned headless tab with a live PTY', async () => {
       // Why: the headless close path kills every leaf PTY and de-persists the
       // parent; an echo must not reach it while the host sees the PTY alive.
@@ -21856,6 +21883,39 @@ describe('OrcaRuntimeService', () => {
         listProcesses: async () => []
       })
       runtime.syncWindowGraph(0, { tabs: [], leaves: [] })
+
+      await runtime.closeMobileSessionTab(`id:${TEST_WORKTREE_ID}`, 'host-tab', {
+        reason: 'pty-exit'
+      })
+
+      expect(getSession().tabsByWorktree[TEST_WORKTREE_ID]).toEqual([])
+      expect(getSession().terminalLayoutsByTabId['host-tab']).toBeUndefined()
+    })
+
+    it('retires a dead headless tab whose exited PTY still has a retained record', async () => {
+      // Why: onPtyExit keeps the disconnected record in ptysById for status and
+      // exit reads — the production state after a real exit. The gate must not
+      // read record presence as liveness or the dead tab never retires and the
+      // client echo loops.
+      const { runtimeStore, getSession } = makeRuntimeStoreWithWorkspaceSession(
+        makeWorkspaceSessionWithHeadlessTerminal()
+      )
+      const processes: { id: string; cwd: string; title: string }[] = [
+        { id: 'persisted-pty', cwd: TEST_WORKTREE_PATH, title: 'Shell' }
+      ]
+      const runtime = new OrcaRuntimeService(runtimeStore as never)
+      runtime.setPtyController({
+        write: () => true,
+        kill: () => true,
+        getForegroundProcess: async () => null,
+        listProcesses: async () => processes
+      })
+      runtime.syncWindowGraph(0, { tabs: [], leaves: [] })
+      // Seed the connected PTY record from the controller listing, then let the
+      // process die: the record flips to disconnected but stays retained.
+      await runtime.listMobileSessionTabs(`id:${TEST_WORKTREE_ID}`)
+      runtime.onPtyExit('persisted-pty', 0)
+      processes.length = 0
 
       await runtime.closeMobileSessionTab(`id:${TEST_WORKTREE_ID}`, 'host-tab', {
         reason: 'pty-exit'

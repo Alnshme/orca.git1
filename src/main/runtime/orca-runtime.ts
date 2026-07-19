@@ -4806,7 +4806,7 @@ export class OrcaRuntimeService {
     worktreeSelector: string,
     tabId: string,
     options: { reason?: RuntimeSessionTabCloseReason } = {}
-  ): Promise<{ closed: true }> {
+  ): Promise<{ closed: true; refused?: true }> {
     const explicitWorktreeId = this.getValidatedExplicitWorktreeIdSelector(worktreeSelector)
     const worktreeId =
       explicitWorktreeId ?? (await this.resolveWorktreeSelector(worktreeSelector)).id
@@ -4840,12 +4840,26 @@ export class OrcaRuntimeService {
           (candidate): candidate is RuntimeMobileSessionTerminalTab =>
             candidate.type === 'terminal' && candidate.parentTabId === tab.parentTabId
         )
-        const hasLivePty = parentLeaves.some(
-          (candidate) => this.findPtyForMobileTerminalTab(worktreeId, candidate) !== null
-        )
-        if (hasLivePty) {
-          this.republishMobileSessionTabsSnapshot(worktreeId)
-          return { closed: true }
+        // Why: exited PTYs keep a disconnected record in ptysById for status
+        // reads (and a still-synced leaf retains its record), so record
+        // presence is not liveness — only `connected` counts, or a genuinely
+        // dead tab never retires and the echo loops forever.
+        const leafHasConnectedPty = (leaf: RuntimeMobileSessionTerminalTab): boolean =>
+          this.findPtyForMobileTerminalTab(worktreeId, leaf)?.connected === true
+        if (parentLeaves.some(leafHasConnectedPty)) {
+          // Why: when the echo addresses a dead leaf under a live sibling we
+          // still refuse (every reachable close path below destroys the whole
+          // parent, live sibling included) but skip the republish — re-adding
+          // the dead leaf on the echoing client would feed an endless
+          // refuse→republish→re-echo cycle.
+          const addressedDeadLeaf = tab.id === tabId && !leafHasConnectedPty(tab)
+          if (!addressedDeadLeaf) {
+            this.republishMobileSessionTabsSnapshot(worktreeId)
+          }
+          // Why: `refused` is a skew-safe marker — old clients ignore it; new
+          // clients can clear their recorded close intent instead of showing
+          // the still-live tab as gone until the next snapshot.
+          return { closed: true, refused: true }
         }
       }
       // Why: a runtime-owned headless tab is absent from renderer state, so the
