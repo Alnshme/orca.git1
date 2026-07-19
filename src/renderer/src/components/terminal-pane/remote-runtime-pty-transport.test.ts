@@ -19,9 +19,15 @@ describe('createRemoteRuntimePtyTransport', () => {
   const runtimeCall = vi.fn()
   const runtimeSubscribe = vi.fn()
   const subscriptionSendBinary = vi.fn()
+  const subscriptionUnsubscribe = vi.fn()
   let subscriptionCallbacks: {
     onResponse: (response: unknown) => void
     onBinary?: (bytes: Uint8Array<ArrayBufferLike>) => void
+    onError?: (error: { code: string; message: string }) => void
+    onClose?: () => void
+  } | null = null
+  let sessionTabsCallbacks: {
+    onResponse: (response: unknown) => void
     onError?: (error: { code: string; message: string }) => void
     onClose?: () => void
   } | null = null
@@ -30,6 +36,22 @@ describe('createRemoteRuntimePtyTransport', () => {
     subscriptionCallbacks?.onResponse({
       ok: true,
       result: { type: 'ready' }
+    })
+  }
+
+  function emitSessionTabsSnapshot(tabs: unknown[], snapshotVersion = 1): void {
+    sessionTabsCallbacks?.onResponse({
+      ok: true,
+      result: {
+        type: 'snapshot',
+        worktree: 'id:wt-1',
+        publicationEpoch: 'epoch-1',
+        snapshotVersion,
+        activeGroupId: null,
+        activeTabId: null,
+        activeTabType: null,
+        tabs
+      }
     })
   }
 
@@ -127,13 +149,22 @@ describe('createRemoteRuntimePtyTransport', () => {
     vi.doUnmock('../../runtime/remote-runtime-terminal-multiplexer')
     vi.clearAllMocks()
     subscriptionCallbacks = null
+    sessionTabsCallbacks = null
     subscriptionSendBinary.mockReset()
+    subscriptionUnsubscribe.mockReset()
     runtimeCall.mockResolvedValue({ ok: true, result: { terminal: { handle: 'terminal-1' } } })
     runtimeSubscribe.mockImplementation(
-      async (_args: unknown, callbacks: typeof subscriptionCallbacks) => {
+      async (
+        args: { method?: string },
+        callbacks: typeof subscriptionCallbacks | typeof sessionTabsCallbacks
+      ) => {
+        if (args.method === 'session.tabs.subscribe') {
+          sessionTabsCallbacks = callbacks
+          return { unsubscribe: vi.fn() }
+        }
         subscriptionCallbacks = callbacks
         queueMicrotask(emitMultiplexReady)
-        return { unsubscribe: vi.fn(), sendBinary: subscriptionSendBinary }
+        return { unsubscribe: subscriptionUnsubscribe, sendBinary: subscriptionSendBinary }
       }
     )
     vi.stubGlobal('window', {
@@ -172,7 +203,8 @@ describe('createRemoteRuntimePtyTransport', () => {
     await vi.waitFor(() =>
       expect(latestSubscribePayload().capabilities).toEqual({
         ackOutput: 1,
-        desktopViewportClaims: 1
+        desktopViewportClaims: 1,
+        queryReplayFrames: 1
       })
     )
     expect(runtimeSubscribe).toHaveBeenCalledWith(
@@ -303,82 +335,60 @@ describe('createRemoteRuntimePtyTransport', () => {
     })
   })
 
-  it('re-derives the host session handle after a transport close instead of resubscribing the stale one', async () => {
+  it('commits a recovered host handle only after its authoritative snapshot subscribes', async () => {
     const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
-    const { getAllOverrides, setFitOverride } =
-      await import('@/lib/pane-manager/mobile-fit-overrides')
-    const { getAllDrivers, setDriverForPty } =
-      await import('@/lib/pane-manager/mobile-driver-state')
     const onPtySpawn = vi.fn()
-    const onPtyRebind = vi.fn()
+    const onReplayData = vi.fn()
     const transport = createRemoteRuntimePtyTransport('env-1', {
       worktreeId: 'wt-1',
       tabId: 'web-terminal-tab-1',
       leafId: 'pane:1',
-      onPtySpawn,
-      onPtyRebind
+      onPtySpawn
     })
 
     transport.attach({
       existingPtyId: 'remote:env-1@@terminal-1',
       cols: 80,
       rows: 24,
-      callbacks: {}
+      callbacks: { onReplayData }
     })
     await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
-    expect(latestSubscribePayload()).toMatchObject({ terminal: 'terminal-1' })
-    setFitOverride('remote:env-1@@terminal-1', 'mobile-fit', 49, 20)
-    setDriverForPty('remote:env-1@@terminal-1', { kind: 'mobile', clientId: 'phone-1' })
+    const firstSubscriptionCallbacks = subscriptionCallbacks
 
-    // Why: while the tunnel was down the host re-minted this pane's handle;
-    // resubscribing the stale closure handle would bind the mirror to a
-    // different PTY (#7718). The transport must re-derive from the snapshot.
-    runtimeCall.mockImplementation(async (args: { method: string }) =>
-      args.method === 'session.tabs.list'
-        ? {
-            ok: true,
-            result: {
-              worktree: 'wt-1',
-              publicationEpoch: 'epoch-1',
-              snapshotVersion: 2,
-              activeGroupId: null,
-              activeTabId: 'tab-1::pane:1',
-              activeTabType: 'terminal',
-              tabs: [
-                {
-                  type: 'terminal',
-                  id: 'tab-1::pane:1',
-                  parentTabId: 'tab-1',
-                  leafId: 'pane:1',
-                  title: 'Terminal',
-                  isActive: true,
-                  status: 'ready',
-                  terminal: 'terminal-2'
-                }
-              ]
-            }
-          }
-        : { ok: true, result: {} }
-    )
-    const subscribeCallsBefore = runtimeSubscribe.mock.calls.length
+    firstSubscriptionCallbacks?.onClose?.()
+    await vi.waitFor(() => expect(sessionTabsCallbacks).not.toBeNull())
+    emitSessionTabsSnapshot([
+      {
+        type: 'terminal',
+        id: 'tab-1::pane:1',
+        parentTabId: 'tab-1',
+        leafId: 'pane:1',
+        title: 'Terminal',
+        isActive: true,
+        status: 'ready',
+        terminal: 'terminal-2'
+      }
+    ])
+    await vi.waitFor(() => expect(latestSubscribePayload().terminal).toBe('terminal-2'))
 
-    // The dedicated multiplex socket dies (liveness/close) → onTransportClose.
-    subscriptionCallbacks?.onClose?.()
-
-    await vi.waitFor(() =>
-      expect(runtimeSubscribe.mock.calls.length).toBeGreaterThan(subscribeCallsBefore)
-    )
-    await vi.waitFor(() =>
-      expect(latestSubscribePayload()).toMatchObject({ terminal: 'terminal-2' })
-    )
-    expect(transport.getPtyId()).toContain('terminal-2')
+    expect(transport.getPtyId()).toBe('remote:env-1@@terminal-1')
     expect(onPtySpawn).not.toHaveBeenCalled()
-    expect(onPtyRebind).toHaveBeenCalledWith(
-      expect.stringContaining('terminal-2'),
-      expect.stringContaining('terminal-1')
+    expect(onReplayData).not.toHaveBeenCalled()
+
+    const { streamId } = latestSubscribePayload()
+    emitSnapshot(streamId, 'authoritative replay')
+
+    await vi.waitFor(() => {
+      expect(transport.getPtyId()).toBe('remote:env-1@@terminal-2')
+      expect(onPtySpawn).toHaveBeenCalledOnce()
+      expect(onReplayData).toHaveBeenCalledWith('authoritative replay')
+    })
+    expect(runtimeCall).not.toHaveBeenCalledWith(
+      expect.objectContaining({ method: 'terminal.create' })
     )
-    expect([...getAllOverrides().keys()]).toEqual(['remote:env-1@@terminal-2'])
-    expect([...getAllDrivers().keys()]).toEqual(['remote:env-1@@terminal-2'])
+    expect(runtimeCall).not.toHaveBeenCalledWith(
+      expect.objectContaining({ method: 'terminal.close' })
+    )
   })
 
   it('retires the mirror when the host no longer publishes the surface after a transport close', async () => {
@@ -400,24 +410,9 @@ describe('createRemoteRuntimePtyTransport', () => {
     })
     await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
 
-    runtimeCall.mockImplementation(async (args: { method: string }) =>
-      args.method === 'session.tabs.list'
-        ? {
-            ok: true,
-            result: {
-              worktree: 'wt-1',
-              publicationEpoch: 'epoch-1',
-              snapshotVersion: 2,
-              activeGroupId: null,
-              activeTabId: null,
-              activeTabType: null,
-              tabs: []
-            }
-          }
-        : { ok: true, result: {} }
-    )
-
     subscriptionCallbacks?.onClose?.()
+    await vi.waitFor(() => expect(sessionTabsCallbacks).not.toBeNull())
+    emitSessionTabsSnapshot([])
 
     // Why: no red xterm error — retire quietly and let the next session-tabs
     // snapshot drive respawn/removal.
@@ -473,379 +468,34 @@ describe('createRemoteRuntimePtyTransport', () => {
     )
   })
 
-  it('keeps the regular TUI and draft through inventory failure and stale-handle reconnect', async () => {
+  it('retires stale host-owned terminal handles without surfacing pane errors', async () => {
     const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
     const onError = vi.fn()
     const onPtyExit = vi.fn()
-    const onPtySpawn = vi.fn()
-    const onPtyRebind = vi.fn()
-    const onExit = vi.fn()
-    const onDisconnect = vi.fn()
-    const renderedScreen: string[] = []
     const transport = createRemoteRuntimePtyTransport('env-1', {
       worktreeId: 'wt-1',
       tabId: 'web-terminal-tab-1',
       leafId: 'pane:1',
-      onPtyExit,
-      onPtySpawn,
-      onPtyRebind
+      onPtyExit
     })
 
     transport.attach({
       existingPtyId: 'remote:env-1@@terminal-stale',
       cols: 80,
       rows: 24,
-      callbacks: {
-        onError,
-        onExit,
-        onDisconnect,
-        onData: (data) => renderedScreen.push(data),
-        onReplayData: (data) => renderedScreen.push(data)
-      }
+      callbacks: { onError }
     })
     await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
-    const initialStreamId = latestSubscribePayload().streamId
-    const draft = 'QA regular reconnect draft - keep this unsent'
-    emitOutput(initialStreamId, draft)
-
-    let hostListCalls = 0
-    runtimeCall.mockImplementation(async (args: { method: string }) => {
-      if (args.method === 'session.tabs.list') {
-        hostListCalls += 1
-        if (hostListCalls === 1) {
-          throw new Error('runtime reconnect in progress')
-        }
-        const terminal =
-          hostListCalls === 2
-            ? 'terminal-stale'
-            : hostListCalls === 3
-              ? null
-              : 'terminal-reconnected'
-        return {
-          ok: true,
-          result: {
-            worktree: 'wt-1',
-            publicationEpoch: 'epoch-1',
-            snapshotVersion: hostListCalls + 1,
-            activeGroupId: null,
-            activeTabId: 'tab-1::pane:1',
-            activeTabType: 'terminal',
-            tabs: [
-              {
-                type: 'terminal',
-                id: 'tab-1::pane:1',
-                parentTabId: 'tab-1',
-                leafId: 'pane:1',
-                title: 'Claude Code',
-                isActive: true,
-                status: terminal ? 'ready' : 'pending-handle',
-                terminal
-              }
-            ]
-          }
-        }
-      }
-      return { ok: true, result: {} }
-    })
+    const { streamId } = latestSubscribePayload()
 
     subscriptionCallbacks?.onResponse({
       ok: true,
-      result: { type: 'error', streamId: initialStreamId, message: 'terminal_handle_stale' }
+      result: { type: 'error', streamId, message: 'terminal_handle_stale' }
     })
-
-    await vi.waitFor(() => expect(hostListCalls).toBeGreaterThanOrEqual(1))
-    expect(latestSubscribePayload()).toMatchObject({ terminal: 'terminal-stale' })
-    expect(onPtyExit).not.toHaveBeenCalled()
-    await vi.waitFor(
-      () => expect(latestSubscribePayload()).toMatchObject({ terminal: 'terminal-reconnected' }),
-      { timeout: 2_000 }
-    )
-    const replacementStreamId = latestSubscribePayload().streamId
-    emitSnapshot(replacementStreamId, draft)
 
     expect(onError).not.toHaveBeenCalled()
-    expect(onPtyExit).not.toHaveBeenCalled()
-    expect(onPtySpawn).not.toHaveBeenCalled()
-    expect(onPtyRebind).toHaveBeenCalledOnce()
-    expect(onPtyRebind).toHaveBeenCalledWith(
-      'remote:env-1@@terminal-reconnected',
-      'remote:env-1@@terminal-stale'
-    )
-    expect(onExit).not.toHaveBeenCalled()
-    expect(onDisconnect).not.toHaveBeenCalled()
-    expect(transport.getPtyId()).toBe('remote:env-1@@terminal-reconnected')
-    expect(transport.isConnected()).toBe(true)
-    expect(renderedScreen.at(-1)).toBe(draft)
-    expect(hostListCalls).toBe(4)
-    const subscribedTerminals = subscriptionSendBinary.mock.calls
-      .map((call) => decodeTerminalStreamFrame(call[0]))
-      .flatMap((frame) => {
-        if (frame?.opcode !== TerminalStreamOpcode.Subscribe) {
-          return []
-        }
-        const payload = decodeTerminalStreamJson<{ terminal: string }>(frame.payload)
-        return payload ? [payload.terminal] : []
-      })
-    expect(subscribedTerminals).toEqual(['terminal-stale', 'terminal-reconnected'])
-  })
-
-  it('reattaches from a later host snapshot after bounded replacement polling stops', async () => {
-    vi.useFakeTimers()
-    try {
-      const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
-      const onError = vi.fn()
-      const onPtyExit = vi.fn()
-      const onPtyRebind = vi.fn()
-      const transport = createRemoteRuntimePtyTransport('env-1', {
-        worktreeId: 'wt-1',
-        tabId: 'web-terminal-tab-1',
-        leafId: 'pane:1',
-        onPtyExit,
-        onPtyRebind
-      })
-
-      transport.attach({
-        existingPtyId: 'remote:env-1@@terminal-stale',
-        cols: 80,
-        rows: 24,
-        callbacks: { onError }
-      })
-      await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
-
-      let hostListCalls = 0
-      runtimeCall.mockImplementation(async (args: { method: string }) => {
-        if (args.method === 'terminal.send') {
-          return {
-            ok: false,
-            error: { code: 'terminal_handle_stale', message: 'terminal_handle_stale' }
-          }
-        }
-        if (args.method !== 'session.tabs.list') {
-          return { ok: true, result: {} }
-        }
-        hostListCalls += 1
-        return {
-          ok: true,
-          result: {
-            worktree: 'wt-1',
-            publicationEpoch: 'epoch-1',
-            snapshotVersion: hostListCalls + 1,
-            activeGroupId: null,
-            activeTabId: 'tab-1::pane:1',
-            activeTabType: 'terminal',
-            tabs: [
-              {
-                type: 'terminal',
-                id: 'tab-1::pane:1',
-                parentTabId: 'tab-1',
-                leafId: 'pane:1',
-                title: 'Claude Code',
-                isActive: true,
-                status: 'ready',
-                terminal: 'terminal-stale'
-              }
-            ]
-          }
-        }
-      })
-
-      subscriptionCallbacks?.onResponse({
-        ok: true,
-        result: {
-          type: 'error',
-          streamId: latestSubscribePayload().streamId,
-          message: 'terminal_handle_stale'
-        }
-      })
-      await vi.advanceTimersByTimeAsync(16_000)
-
-      expect(hostListCalls).toBeGreaterThan(1)
-      expect(hostListCalls).toBeLessThan(25)
-      const listTimeouts = runtimeCall.mock.calls
-        .map(([args]) => args)
-        .filter((args) => args.method === 'session.tabs.list')
-        .map((args) => args.timeoutMs as number)
-      expect(listTimeouts[0]).toBe(15_000)
-      expect(listTimeouts.every((timeoutMs) => timeoutMs > 0 && timeoutMs <= 15_000)).toBe(true)
-      expect(listTimeouts.at(-1)).toBeLessThanOrEqual(1_000)
-      expect(onError).not.toHaveBeenCalled()
-      expect(onPtyExit).not.toHaveBeenCalled()
-      expect(transport.getPtyId()).toBe('remote:env-1@@terminal-stale')
-      expect(transport.isConnected()).toBe(true)
-      const handleEvents = await import('../../runtime/web-session-terminal-handle-events')
-      expect(handleEvents.getWebSessionTerminalHandleSubscriberCountForTests()).toBe(1)
-
-      const listCallsAfterBound = hostListCalls
-      await expect(transport.sendInputAccepted?.('retry while reconnecting')).resolves.toBe(false)
-      await vi.advanceTimersByTimeAsync(16_000)
-
-      // The accepted-snapshot listener already owns recovery. User input must
-      // not turn a bounded reconnect into recurring host-inventory polling.
-      expect(hostListCalls).toBe(listCallsAfterBound)
-      expect(handleEvents.getWebSessionTerminalHandleSubscriberCountForTests()).toBe(1)
-
-      handleEvents.queueAcceptedWebSessionTerminalSnapshot(
-        {
-          worktree: 'wt-1',
-          publicationEpoch: 'epoch-2',
-          snapshotVersion: 1,
-          activeGroupId: null,
-          activeTabId: 'tab-1::pane:1',
-          activeTabType: 'terminal',
-          tabs: [
-            {
-              type: 'terminal',
-              id: 'tab-1::pane:1',
-              parentTabId: 'tab-1',
-              leafId: 'pane:1',
-              title: 'Claude Code',
-              isActive: true,
-              status: 'ready',
-              terminal: 'terminal-after-timeout'
-            }
-          ]
-        },
-        'env-1'
-      )
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.waitFor(() =>
-        expect(latestSubscribePayload()).toMatchObject({ terminal: 'terminal-after-timeout' })
-      )
-
-      expect(onPtyRebind).toHaveBeenCalledWith(
-        'remote:env-1@@terminal-after-timeout',
-        'remote:env-1@@terminal-stale'
-      )
-      expect(onPtyExit).not.toHaveBeenCalled()
-      expect(transport.getPtyId()).toBe('remote:env-1@@terminal-after-timeout')
-      expect(handleEvents.getWebSessionTerminalHandleSubscriberCountForTests()).toBe(0)
-      const subscribedTerminals = subscriptionSendBinary.mock.calls
-        .map((call) => decodeTerminalStreamFrame(call[0]))
-        .flatMap((frame) => {
-          if (frame?.opcode !== TerminalStreamOpcode.Subscribe) {
-            return []
-          }
-          const payload = decodeTerminalStreamJson<{ terminal: string }>(frame.payload)
-          return payload ? [payload.terminal] : []
-        })
-      expect(subscribedTerminals).toEqual(['terminal-stale', 'terminal-after-timeout'])
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('coalesces concurrent stale errors for the handle that was replaced', async () => {
-    const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
-    const onPtyExit = vi.fn()
-    const transport = createRemoteRuntimePtyTransport('env-1', {
-      worktreeId: 'wt-1',
-      tabId: 'web-terminal-tab-1',
-      leafId: 'pane:1',
-      onPtyExit
-    })
-
-    transport.attach({
-      existingPtyId: 'remote:env-1@@terminal-stale',
-      cols: 80,
-      rows: 24,
-      callbacks: {}
-    })
-    await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
-
-    let resolveHostList: (response: unknown) => void = () => {}
-    const hostListResponse = new Promise((resolve) => {
-      resolveHostList = resolve
-    })
-    let hostListCalls = 0
-    runtimeCall.mockImplementation((args: { method: string }) => {
-      if (args.method === 'terminal.send') {
-        return Promise.resolve({
-          ok: false,
-          error: { code: 'terminal_handle_stale', message: 'terminal_handle_stale' }
-        })
-      }
-      if (args.method === 'session.tabs.list') {
-        hostListCalls += 1
-        return hostListResponse
-      }
-      return Promise.resolve({ ok: true, result: {} })
-    })
-
-    const sendInputAccepted = transport.sendInputAccepted
-    if (!sendInputAccepted) {
-      throw new Error('Expected acknowledged remote terminal input')
-    }
-    const sends = Promise.all([sendInputAccepted('first'), sendInputAccepted('second')])
-    await vi.waitFor(() => expect(hostListCalls).toBe(1))
-    await expect(sends).resolves.toEqual([false, false])
-
-    resolveHostList({
-      ok: true,
-      result: {
-        worktree: 'wt-1',
-        publicationEpoch: 'epoch-1',
-        snapshotVersion: 2,
-        activeGroupId: null,
-        activeTabId: 'tab-1::pane:1',
-        activeTabType: 'terminal',
-        tabs: [
-          {
-            type: 'terminal',
-            id: 'tab-1::pane:1',
-            parentTabId: 'tab-1',
-            leafId: 'pane:1',
-            title: 'Claude Code',
-            isActive: true,
-            status: 'ready',
-            terminal: 'terminal-reconnected'
-          }
-        ]
-      }
-    })
-
-    await vi.waitFor(() =>
-      expect(latestSubscribePayload()).toMatchObject({ terminal: 'terminal-reconnected' })
-    )
-    await Promise.resolve()
-
-    // Why: the second stale response belonged to terminal-stale. Replaying it
-    // against the replacement would add another polling loop and retire it.
-    expect(hostListCalls).toBe(1)
-    expect(onPtyExit).not.toHaveBeenCalled()
-    expect(transport.getPtyId()).toBe('remote:env-1@@terminal-reconnected')
-    expect(transport.isConnected()).toBe(true)
-  })
-
-  it('still retires the regular TUI surface after an explicit terminal exit', async () => {
-    const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
-    const onPtyExit = vi.fn()
-    const transport = createRemoteRuntimePtyTransport('env-1', {
-      worktreeId: 'wt-1',
-      tabId: 'web-terminal-tab-1',
-      leafId: 'pane:1',
-      onPtyExit
-    })
-
-    transport.attach({
-      existingPtyId: 'remote:env-1@@terminal-exited',
-      cols: 80,
-      rows: 24,
-      callbacks: {}
-    })
-    await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
-
-    subscriptionCallbacks?.onResponse({
-      ok: true,
-      result: {
-        type: 'error',
-        streamId: latestSubscribePayload().streamId,
-        message: 'terminal_exited'
-      }
-    })
-
-    expect(onPtyExit).toHaveBeenCalledWith('remote:env-1@@terminal-exited')
+    expect(onPtyExit).toHaveBeenCalledWith('remote:env-1@@terminal-stale')
     expect(transport.getPtyId()).toBeNull()
-    expect(transport.isConnected()).toBe(false)
   })
 
   it('ignores stale stream end after reattaching a newer remote terminal', async () => {
@@ -866,6 +516,7 @@ describe('createRemoteRuntimePtyTransport', () => {
     })
     await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
     const oldStreamId = latestSubscribePayload().streamId
+    const oldSubscriptionCallbacks = subscriptionCallbacks
 
     transport.attach({
       existingPtyId: 'remote:env-1@@terminal-new',
@@ -873,7 +524,7 @@ describe('createRemoteRuntimePtyTransport', () => {
       rows: 24,
       callbacks: {}
     })
-    subscriptionCallbacks?.onResponse({
+    oldSubscriptionCallbacks?.onResponse({
       ok: true,
       result: { type: 'end', streamId: oldStreamId }
     })
@@ -1788,7 +1439,400 @@ describe('createRemoteRuntimePtyTransport', () => {
     )
   })
 
-  it('resubscribes without surfacing a PTY error when the remote runtime subscription closes', async () => {
+  it('reconstructs plain startup rejection data as a local structured error', async () => {
+    runtimeSubscribe.mockRejectedValue({
+      code: 'unauthorized',
+      message: 'Remote Orca runtime rejected the pairing token.'
+    })
+    const {
+      _getRemoteRuntimeTerminalMultiplexerCountForTest,
+      getRemoteRuntimeTerminalMultiplexer
+    } = await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const onError = vi.fn()
+    const onTransportClose = vi.fn()
+
+    const rejection = await getRemoteRuntimeTerminalMultiplexer('env-1')
+      .subscribeTerminal({
+        terminal: 'terminal-1',
+        client: { id: 'desktop:test', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError,
+          onTransportClose
+        }
+      })
+      .catch((error: unknown) => error)
+
+    expect(rejection).toBeInstanceOf(Error)
+    expect(rejection).toMatchObject({
+      code: 'unauthorized',
+      message: 'Remote Orca runtime rejected the pairing token.'
+    })
+    expect(onError).not.toHaveBeenCalled()
+    expect(onTransportClose).not.toHaveBeenCalled()
+    expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+  })
+
+  it('rejects every connecting waiter without pane delivery when error and close precede the handle', async () => {
+    let resolveSubscription!: (value: {
+      unsubscribe: () => void
+      sendBinary: typeof subscriptionSendBinary
+    }) => void
+    runtimeSubscribe.mockImplementation(
+      (_args: unknown, callbacks: typeof subscriptionCallbacks) => {
+        subscriptionCallbacks = callbacks
+        return new Promise((resolve) => {
+          resolveSubscription = resolve
+        })
+      }
+    )
+    const {
+      _getRemoteRuntimeTerminalMultiplexerCountForTest,
+      getRemoteRuntimeTerminalMultiplexer
+    } = await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const multiplexer = getRemoteRuntimeTerminalMultiplexer('env-1')
+    const firstError = vi.fn()
+    const secondError = vi.fn()
+    const firstTransportClose = vi.fn()
+    const secondTransportClose = vi.fn()
+
+    const firstPromise = multiplexer.subscribeTerminal({
+      terminal: 'terminal-1',
+      client: { id: 'desktop:first', type: 'desktop' },
+      callbacks: {
+        onData: vi.fn(),
+        onSnapshot: vi.fn(),
+        onError: firstError,
+        onTransportClose: firstTransportClose
+      }
+    })
+    const secondPromise = multiplexer.subscribeTerminal({
+      terminal: 'terminal-2',
+      client: { id: 'desktop:second', type: 'desktop' },
+      callbacks: {
+        onData: vi.fn(),
+        onSnapshot: vi.fn(),
+        onError: secondError,
+        onTransportClose: secondTransportClose
+      }
+    })
+    const settledPromise = Promise.allSettled([firstPromise, secondPromise])
+
+    await vi.waitFor(() => expect(subscriptionCallbacks).not.toBeNull())
+    // Ready alone is not established: the physical handle has not been retained.
+    emitMultiplexReady()
+    const firstSubscriptionCallbacks = subscriptionCallbacks
+    firstSubscriptionCallbacks?.onError?.({
+      code: 'unauthorized',
+      message: 'Remote Orca runtime rejected the pairing token.'
+    })
+    firstSubscriptionCallbacks?.onClose?.()
+
+    const settled = await settledPromise
+    for (const result of settled) {
+      expect(result.status).toBe('rejected')
+      if (result.status === 'rejected') {
+        expect(result.reason).toBeInstanceOf(Error)
+        expect(result.reason).toMatchObject({
+          code: 'unauthorized',
+          message: 'Remote Orca runtime rejected the pairing token.'
+        })
+      }
+    }
+    expect(firstError).not.toHaveBeenCalled()
+    expect(secondError).not.toHaveBeenCalled()
+    expect(firstTransportClose).not.toHaveBeenCalled()
+    expect(secondTransportClose).not.toHaveBeenCalled()
+    expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+
+    resolveSubscription({
+      unsubscribe: subscriptionUnsubscribe,
+      sendBinary: subscriptionSendBinary
+    })
+    await vi.waitFor(() => expect(subscriptionUnsubscribe).toHaveBeenCalledOnce())
+    firstSubscriptionCallbacks?.onError?.({ code: 'runtime_error', message: 'late error' })
+    firstSubscriptionCallbacks?.onClose?.()
+    expect(firstError).not.toHaveBeenCalled()
+    expect(secondError).not.toHaveBeenCalled()
+    expect(firstTransportClose).not.toHaveBeenCalled()
+    expect(secondTransportClose).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('rejects connecting waiters on close before ready without starting recovery', async () => {
+    runtimeSubscribe.mockImplementation(
+      async (_args: unknown, callbacks: typeof subscriptionCallbacks) => {
+        subscriptionCallbacks = callbacks
+        return { unsubscribe: subscriptionUnsubscribe, sendBinary: subscriptionSendBinary }
+      }
+    )
+    const {
+      _getRemoteRuntimeTerminalMultiplexerCountForTest,
+      getRemoteRuntimeTerminalMultiplexer
+    } = await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const onError = vi.fn()
+    const onTransportClose = vi.fn()
+    const streamPromise = getRemoteRuntimeTerminalMultiplexer('env-1').subscribeTerminal({
+      terminal: 'terminal-1',
+      client: { id: 'desktop:test', type: 'desktop' },
+      callbacks: {
+        onData: vi.fn(),
+        onSnapshot: vi.fn(),
+        onError,
+        onTransportClose
+      }
+    })
+    const rejectionPromise = streamPromise.catch((error: unknown) => error)
+
+    await vi.waitFor(() => expect(subscriptionCallbacks).not.toBeNull())
+    await Promise.resolve()
+    subscriptionCallbacks?.onClose?.()
+    const rejection = await rejectionPromise
+
+    expect(rejection).toBeInstanceOf(Error)
+    expect(rejection).toMatchObject({
+      code: 'remote_runtime_unavailable',
+      message: 'Remote Orca runtime closed the connection.'
+    })
+    expect(onError).not.toHaveBeenCalled()
+    expect(onTransportClose).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+    expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+  })
+
+  it('fans one established recoverable close out once per stream after physical release', async () => {
+    const {
+      _getRemoteRuntimeTerminalMultiplexerCountForTest,
+      getRemoteRuntimeTerminalMultiplexer
+    } = await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const multiplexer = getRemoteRuntimeTerminalMultiplexer('env-1')
+    const firstError = vi.fn()
+    const secondError = vi.fn()
+    let firstStream: { close: () => void } | null = null
+    const firstTransportClose = vi.fn(() => {
+      expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+      firstStream?.close()
+      throw new Error('first recovery callback failed')
+    })
+    const secondTransportClose = vi.fn()
+
+    const streams = await Promise.all([
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-1',
+        client: { id: 'desktop:first', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: firstError,
+          onTransportClose: firstTransportClose
+        }
+      }),
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-2',
+        client: { id: 'desktop:second', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: secondError,
+          onTransportClose: secondTransportClose
+        }
+      })
+    ])
+    firstStream = streams[0]
+    const firstSubscriptionCallbacks = subscriptionCallbacks
+    const transportError = {
+      code: 'remote_runtime_unavailable',
+      message: 'Remote Orca runtime stopped responding; the stream connection was reset.'
+    }
+
+    firstSubscriptionCallbacks?.onError?.(transportError)
+    expect(firstError).not.toHaveBeenCalled()
+    expect(secondError).not.toHaveBeenCalled()
+    expect(firstTransportClose).not.toHaveBeenCalled()
+    expect(secondTransportClose).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).not.toHaveBeenCalled()
+
+    expect(() => firstSubscriptionCallbacks?.onClose?.()).not.toThrow()
+    expect(firstTransportClose).toHaveBeenCalledOnce()
+    expect(firstTransportClose).toHaveBeenCalledWith(transportError)
+    expect(secondTransportClose).toHaveBeenCalledOnce()
+    expect(secondTransportClose).toHaveBeenCalledWith(transportError)
+    expect(firstError).not.toHaveBeenCalled()
+    expect(secondError).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+    expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+
+    firstSubscriptionCallbacks?.onError?.({ code: 'runtime_timeout', message: 'late timeout' })
+    firstSubscriptionCallbacks?.onClose?.()
+    expect(firstTransportClose).toHaveBeenCalledOnce()
+    expect(secondTransportClose).toHaveBeenCalledOnce()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('fans one established fatal error out per stream with no recovery and ignores late close', async () => {
+    const {
+      _getRemoteRuntimeTerminalMultiplexerCountForTest,
+      getRemoteRuntimeTerminalMultiplexer
+    } = await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const multiplexer = getRemoteRuntimeTerminalMultiplexer('env-1')
+    let firstStream: { close: () => void } | null = null
+    const firstError = vi.fn(() => {
+      expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+      firstStream?.close()
+      throw new Error('first fatal callback failed')
+    })
+    const secondError = vi.fn()
+    const firstTransportClose = vi.fn()
+    const secondTransportClose = vi.fn()
+
+    const streams = await Promise.all([
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-1',
+        client: { id: 'desktop:first', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: firstError,
+          onTransportClose: firstTransportClose
+        }
+      }),
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-2',
+        client: { id: 'desktop:second', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: secondError,
+          onTransportClose: secondTransportClose
+        }
+      })
+    ])
+    firstStream = streams[0]
+    const firstSubscriptionCallbacks = subscriptionCallbacks
+
+    expect(() =>
+      firstSubscriptionCallbacks?.onError?.({
+        code: 'unauthorized',
+        message: 'Remote Orca runtime rejected the pairing token.'
+      })
+    ).not.toThrow()
+    expect(firstError).toHaveBeenCalledOnce()
+    expect(firstError).toHaveBeenCalledWith('Remote Orca runtime rejected the pairing token.')
+    expect(secondError).toHaveBeenCalledOnce()
+    expect(secondError).toHaveBeenCalledWith('Remote Orca runtime rejected the pairing token.')
+    expect(firstTransportClose).not.toHaveBeenCalled()
+    expect(secondTransportClose).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+    expect(_getRemoteRuntimeTerminalMultiplexerCountForTest()).toBe(0)
+
+    firstSubscriptionCallbacks?.onClose?.()
+    firstSubscriptionCallbacks?.onError?.({ code: 'runtime_error', message: 'late error' })
+    expect(firstError).toHaveBeenCalledOnce()
+    expect(secondError).toHaveBeenCalledOnce()
+    expect(firstTransportClose).not.toHaveBeenCalled()
+    expect(secondTransportClose).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('delivers a structured normal close only to recovery-capable streams', async () => {
+    const { getRemoteRuntimeTerminalMultiplexer } =
+      await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const multiplexer = getRemoteRuntimeTerminalMultiplexer('env-1')
+    const recoveringError = vi.fn()
+    const recoveringClose = vi.fn()
+    const nonRecoveringError = vi.fn()
+
+    await Promise.all([
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-1',
+        client: { id: 'desktop:first', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: recoveringError,
+          onTransportClose: recoveringClose
+        }
+      }),
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-2',
+        client: { id: 'desktop:second', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: nonRecoveringError
+        }
+      })
+    ])
+    const firstSubscriptionCallbacks = subscriptionCallbacks
+
+    firstSubscriptionCallbacks?.onClose?.()
+
+    expect(recoveringClose).toHaveBeenCalledOnce()
+    expect(recoveringClose).toHaveBeenCalledWith({
+      code: 'remote_runtime_unavailable',
+      message: 'Remote Orca runtime closed the connection.'
+    })
+    expect(recoveringError).not.toHaveBeenCalled()
+    expect(nonRecoveringError).toHaveBeenCalledOnce()
+    expect(nonRecoveringError).toHaveBeenCalledWith('Remote Orca runtime closed the connection.')
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('keeps terminal event errors scoped to their target stream and physical connection', async () => {
+    const { getRemoteRuntimeTerminalMultiplexer } =
+      await import('../../runtime/remote-runtime-terminal-multiplexer')
+    const multiplexer = getRemoteRuntimeTerminalMultiplexer('env-1')
+    const firstError = vi.fn()
+    const secondError = vi.fn()
+    const firstTransportClose = vi.fn()
+    const secondTransportClose = vi.fn()
+    const [first, second] = await Promise.all([
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-1',
+        client: { id: 'desktop:first', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: firstError,
+          onTransportClose: firstTransportClose
+        }
+      }),
+      multiplexer.subscribeTerminal({
+        terminal: 'terminal-2',
+        client: { id: 'desktop:second', type: 'desktop' },
+        callbacks: {
+          onData: vi.fn(),
+          onSnapshot: vi.fn(),
+          onError: secondError,
+          onTransportClose: secondTransportClose
+        }
+      })
+    ])
+    subscriptionSendBinary.mockClear()
+
+    subscriptionCallbacks?.onResponse({
+      id: 'terminal-error',
+      ok: true,
+      result: { type: 'error', streamId: first.streamId, message: 'terminal command failed' },
+      _meta: { runtimeId: 'runtime-test' }
+    })
+
+    expect(firstError).toHaveBeenCalledOnce()
+    expect(firstError).toHaveBeenCalledWith('terminal command failed')
+    expect(secondError).not.toHaveBeenCalled()
+    expect(firstTransportClose).not.toHaveBeenCalled()
+    expect(secondTransportClose).not.toHaveBeenCalled()
+    expect(subscriptionUnsubscribe).not.toHaveBeenCalled()
+    expect(second.sendInput('still alive')).toBe(true)
+    expect(subscriptionSendBinary).toHaveBeenCalledOnce()
+
+    first.close()
+    second.close()
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('resubscribes once without a PTY error for established recoverable error then close', async () => {
     const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
     const onExit = vi.fn()
     const onDisconnect = vi.fn()
@@ -1803,13 +1847,55 @@ describe('createRemoteRuntimePtyTransport', () => {
 
     await transport.connect({ url: '', callbacks: { onExit, onDisconnect, onError } })
     await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
-    subscriptionCallbacks?.onClose?.()
+    const firstSubscriptionCallbacks = subscriptionCallbacks
+    firstSubscriptionCallbacks?.onError?.({
+      code: 'remote_runtime_unavailable',
+      message: 'Remote Orca runtime stopped responding; the stream connection was reset.'
+    })
+
+    expect(onError).not.toHaveBeenCalled()
+    expect(runtimeSubscribe).toHaveBeenCalledTimes(1)
+    expect(subscriptionUnsubscribe).not.toHaveBeenCalled()
+
+    firstSubscriptionCallbacks?.onClose?.()
 
     expect(onExit).not.toHaveBeenCalled()
     expect(onDisconnect).not.toHaveBeenCalled()
     expect(onPtyExit).not.toHaveBeenCalled()
     expect(onError).not.toHaveBeenCalled()
     await vi.waitFor(() => expect(runtimeSubscribe).toHaveBeenCalledTimes(2))
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+
+    firstSubscriptionCallbacks?.onClose?.()
+    firstSubscriptionCallbacks?.onError?.({ code: 'runtime_timeout', message: 'late timeout' })
+    expect(runtimeSubscribe).toHaveBeenCalledTimes(2)
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('surfaces established fatal transport errors once without recovery', async () => {
+    const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
+    const onError = vi.fn()
+    const transport = createRemoteRuntimePtyTransport('env-1', {
+      worktreeId: 'wt-1',
+      tabId: 'tab-1',
+      leafId: 'pane:1'
+    })
+
+    await transport.connect({ url: '', callbacks: { onError } })
+    await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
+    const firstSubscriptionCallbacks = subscriptionCallbacks
+
+    firstSubscriptionCallbacks?.onError?.({
+      code: 'unauthorized',
+      message: 'Remote Orca runtime rejected the pairing token.'
+    })
+    firstSubscriptionCallbacks?.onClose?.()
+
+    expect(onError).toHaveBeenCalledOnce()
+    expect(onError).toHaveBeenCalledWith('Remote Orca runtime rejected the pairing token.')
+    expect(runtimeSubscribe).toHaveBeenCalledTimes(1)
+    expect(subscriptionUnsubscribe).toHaveBeenCalledOnce()
   })
 
   it('releases pending claimed input when reconnect subscription fails', async () => {
@@ -1837,7 +1923,7 @@ describe('createRemoteRuntimePtyTransport', () => {
     rejectReconnect(new Error('reconnect failed'))
 
     await expect(accepted).resolves.toBe(false)
-    expect(onError).toHaveBeenCalledWith('reconnect failed')
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith('reconnect failed'))
   })
 
   it('releases pending claimed input when the remote terminal ends', async () => {
