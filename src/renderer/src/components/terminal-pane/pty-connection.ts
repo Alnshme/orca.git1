@@ -2434,7 +2434,7 @@ export function connectPanePty(
       })
     return claimKey
   }
-  const onExit = (ptyId: string): void => {
+  const onExit = (ptyId: string, opts?: { retiredMirror?: boolean }): void => {
     if (handledExitPtyId === ptyId) {
       return
     }
@@ -2516,6 +2516,15 @@ export function connectPanePty(
       } else if (pendingHibernatedWakeTarget?.ptyId === ptyId) {
         pendingHibernatedWakeTarget = null
       }
+      return
+    }
+    if (opts?.retiredMirror) {
+      // Why: a remote mirror retire (stale handle, bare stream end, local
+      // disconnect) may still have a live host PTY. All pane-local cleanup above
+      // already ran (identical to a real exit), but keep the tab mounted so the
+      // transport can reattach from the next host snapshot instead of closing a
+      // still-live session. Only a host-adjudicated exit reaches the close below.
+      manager.setPaneGpuRendering(pane.id, true)
       return
     }
     manager.setPaneGpuRendering(pane.id, true)
@@ -3317,6 +3326,9 @@ export function connectPanePty(
     ...(paneStartup?.launchAgent ? { launchAgent: paneStartup.launchAgent } : {}),
     ...(paneStartup?.telemetry ? { telemetry: paneStartup.telemetry } : {}),
     onPtyExit: onExit,
+    // Why: only the remote transport fires this — a transient mirror retire runs
+    // the same cleanup as a real exit but keeps the tab so it can reattach.
+    onMirrorRetired: (ptyId: string) => onExit(ptyId, { retiredMirror: true }),
     onPtySpawn,
     onPtyRebind,
     ...(mainSideEffectAuthority

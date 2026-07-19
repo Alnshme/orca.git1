@@ -78,6 +78,7 @@ export function createRemoteRuntimePtyTransport(
     leafId,
     activate,
     onPtyExit,
+    onMirrorRetired,
     onPtySpawn,
     onPtyRebind,
     onTitleChange,
@@ -213,19 +214,31 @@ export function createRemoteRuntimePtyTransport(
     return null
   }
 
+  function hostSessionSurfaceExited(
+    snapshot: RuntimeMobileSessionTabsResult,
+    hostTabId: string
+  ): boolean {
+    // Why: the host marks a leaf `exited` once its PTY dies. Reading it here lets
+    // a reattach that missed the stream's exit frame still close the tab instead
+    // of looping reattach against a dead surface.
+    return getHostSessionTerminalSurfaces(snapshot, hostTabId, { matchRequestedLeaf: true }).some(
+      (tab) => tab.lifecycle === 'exited'
+    )
+  }
+
   async function waitForResubscribeHostSessionHandle(
     hostTabId: string,
     previousHandle: string,
     requireReplacement: boolean
-  ): Promise<string | null | undefined> {
+  ): Promise<{ handle: string | null | undefined; exited: boolean }> {
     if (!worktreeId) {
-      return null
+      return { handle: null, exited: false }
     }
     const worktree = toRuntimeWorktreeSelector(worktreeId)
     const startedAt = Date.now()
     let pollMs = HOST_SESSION_ATTACH_POLL_MS
     let lastListError: unknown = null
-    const finishWithUnknownLiveness = (): undefined => {
+    const finishWithUnknownLiveness = (): { handle: undefined; exited: false } => {
       if (lastListError) {
         console.warn(
           '[remote-runtime-pty] host session inventory unavailable during reconnect:',
@@ -234,7 +247,7 @@ export function createRemoteRuntimePtyTransport(
       }
       // Why: a bounded wait without removal evidence is unknown liveness;
       // keep the mounted pane for an external snapshot to reattach later.
-      return undefined
+      return { handle: undefined, exited: false }
     }
     while (!destroyed && connected && handle === previousHandle) {
       const requestRemainingMs = HOST_SESSION_ATTACH_TIMEOUT_MS - (Date.now() - startedAt)
@@ -257,10 +270,15 @@ export function createRemoteRuntimePtyTransport(
         lastListError = null
         const nextHandle = findReadyHostSessionHandle(listed, hostTabId)
         if (nextHandle && (!requireReplacement || nextHandle !== previousHandle)) {
-          return nextHandle
+          return { handle: nextHandle, exited: false }
+        }
+        // Why: host-adjudicated exit on the leaf must close the tab even when no
+        // ready handle is published (or the surface still exists as exited-only).
+        if (hostSessionSurfaceExited(listed, hostTabId)) {
+          return { handle: null, exited: true }
         }
         if (!hasHostSessionTerminalSurface(listed, hostTabId)) {
-          return null
+          return { handle: null, exited: false }
         }
       } catch (error) {
         // Why: the session inventory can race the same runtime reconnect that
@@ -276,7 +294,7 @@ export function createRemoteRuntimePtyTransport(
       await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remainingMs)))
       pollMs = Math.min(pollMs * 2, HOST_SESSION_REPLACEMENT_POLL_MAX_MS)
     }
-    return undefined
+    return { handle: undefined, exited: false }
   }
 
   async function attachHostSessionMirror(
@@ -481,7 +499,21 @@ export function createRemoteRuntimePtyTransport(
     )
   }
 
-  function retireRemoteTerminalId(): void {
+  // Why: the host owns terminal lifecycle. A genuine exit (typed `exited` frame
+  // or a snapshot marked `exited`) retires the tab via onPtyExit; a mirror
+  // retire (stale handle, no_connected_pty, bare stream end, local disconnect)
+  // may still have a live remote PTY, so it routes to onMirrorRetired to
+  // reattach/re-derive from the next snapshot instead of closing the tab.
+  // Falls back to onPtyExit when a consumer did not opt into the split.
+  function notifyPtyGone(ptyId: string, reason: 'exit' | 'retire'): void {
+    if (reason === 'exit') {
+      onPtyExit?.(ptyId)
+      return
+    }
+    ;(onMirrorRetired ?? onPtyExit)?.(ptyId)
+  }
+
+  function retireRemoteTerminalId(reason: 'exit' | 'retire' = 'retire'): void {
     connected = false
     clearPublishedHandleWait()
     clearPendingViewportClaim()
@@ -490,7 +522,7 @@ export function createRemoteRuntimePtyTransport(
     remotePtyId = null
     closeMultiplexedStream()
     if (stalePtyId) {
-      onPtyExit?.(stalePtyId)
+      notifyPtyGone(stalePtyId, reason)
     }
   }
 
@@ -581,7 +613,7 @@ export function createRemoteRuntimePtyTransport(
   ): Promise<void> {
     if (tabId && isWebTerminalSurfaceTabId(tabId)) {
       const hostTabId = toHostSessionTabId(tabId)
-      const nextHandle = await waitForResubscribeHostSessionHandle(
+      const { handle: nextHandle, exited } = await waitForResubscribeHostSessionHandle(
         hostTabId,
         previousHandle,
         requireReplacement
@@ -593,9 +625,10 @@ export function createRemoteRuntimePtyTransport(
         return
       }
       if (!nextHandle) {
-        // Why: the host no longer publishes this surface; retire quietly and
-        // let the next session-tabs snapshot drive respawn/removal.
-        retireRemoteTerminalId()
+        // A surface the host marks `exited` is a genuine death — close the tab.
+        // Otherwise the host stopped publishing this surface (transport blip):
+        // retire quietly and let the next snapshot drive reattach/removal.
+        retireRemoteTerminalId(exited ? 'exit' : 'retire')
         return
       }
       if (nextHandle !== previousHandle) {
@@ -716,7 +749,27 @@ export function createRemoteRuntimePtyTransport(
           storedCallbacks.onExit?.(0)
           storedCallbacks.onDisconnect?.()
           if (subscribedPtyId) {
-            onPtyExit?.(subscribedPtyId)
+            // Bare stream end carries no lifecycle meaning (stale/no-pty paths
+            // send it too), so retire the mirror rather than kill the tab.
+            notifyPtyGone(subscribedPtyId, 'retire')
+          }
+        },
+        onExited: (exitCode) => {
+          if (!isCurrentSubscription()) {
+            return
+          }
+          outputProcessor.clearAccumulatedState()
+          connected = false
+          handle = null
+          remotePtyId = null
+          multiplexedStream = null
+          multiplexedStreamHandle = null
+          clearPendingViewportClaim()
+          storedCallbacks.onExit?.(exitCode ?? 0)
+          storedCallbacks.onDisconnect?.()
+          if (subscribedPtyId) {
+            // Host-adjudicated genuine exit: close the tab.
+            notifyPtyGone(subscribedPtyId, 'exit')
           }
         },
         onError: (message) => {
@@ -916,7 +969,8 @@ export function createRemoteRuntimePtyTransport(
       remotePtyId = null
       storedCallbacks.onDisconnect?.()
       if (id) {
-        onPtyExit?.(id)
+        // Local transport drop, not a process death — retire and reattach.
+        notifyPtyGone(id, 'retire')
       }
     },
 

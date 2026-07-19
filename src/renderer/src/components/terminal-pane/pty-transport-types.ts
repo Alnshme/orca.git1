@@ -155,6 +155,11 @@ export type IpcPtyTransportOptions = {
   terminalColorQueryReplies?: TerminalOscColorQueryReplyColors
   telemetry?: EventProps<'agent_started'>
   onPtyExit?: (ptyId: string) => void
+  // Why: a mirror retire (stale handle, bare stream end, local disconnect) whose
+  // remote PTY may still be alive. Distinct from onPtyExit so the consumer can
+  // reattach/re-derive from the snapshot instead of closing the tab. Only the
+  // remote transport fires it; consumers that omit it keep legacy onPtyExit.
+  onMirrorRetired?: (ptyId: string) => void
   onTitleChange?: (title: string, rawTitle: string) => void
   onPtySpawn?: (ptyId: string) => void
   /** Rebind an existing pane after its provider replaces the PTY identity. */
