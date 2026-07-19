@@ -72,7 +72,9 @@ function getManagedScript(
       // spaces); a PowerShell post on top of that meant two interpreter
       // startups per hook. The post runs inside the .cmd (cmd.exe context), so
       // curl works the same here as for the POSIX/Codex hooks.
-      buildWindowsAgentHookCurlPostCommand('claude'),
+      // Why: configDir identifies which CLAUDE_CONFIG_DIR flavor posted (path
+      // string only — never tokens); empty/absent means the default install.
+      buildWindowsAgentHookCurlPostCommand('claude', ['configDir=%CLAUDE_CONFIG_DIR%']),
       'exit /b 0',
       ...buildWindowsHookStdinDrainEpilogue(),
       ''
@@ -128,6 +130,10 @@ function getManagedScript(
     '  --data-urlencode "worktreeId=${ORCA_WORKTREE_ID}" \\',
     '  --data-urlencode "env=${ORCA_AGENT_HOOK_ENV}" \\',
     '  --data-urlencode "version=${ORCA_AGENT_HOOK_VERSION}" \\',
+    // Why: identifies which CLAUDE_CONFIG_DIR flavor posted (path string only —
+    // never tokens). Empty for default installs and ignored by the server;
+    // pre-update scripts that omit the field behave identically.
+    '  --data-urlencode "configDir=${CLAUDE_CONFIG_DIR}" \\',
     '  --data-urlencode "payload@-" >/dev/null 2>&1 || true',
     'exit 0',
     ''

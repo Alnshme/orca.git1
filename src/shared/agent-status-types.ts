@@ -158,6 +158,9 @@ export type AgentStatusEntry = {
   providerSession?: AgentProviderSessionMetadata
   /** Live-only Command Code turn boundary key; not persisted to last-status.json. */
   promptInteractionKey?: string
+  /** Non-default CLAUDE_CONFIG_DIR the reporting agent runs against. Drives
+   *  the sidebar flavor label ("Claude · grok"). Absent for default installs. */
+  configDir?: string
 }
 
 export type MigrationUnsupportedPtyEntry = {
@@ -190,6 +193,10 @@ export type AgentStatusPayload = {
   interrupted?: boolean
   /** Live subagents/teammates of the reporting session. See AgentStatusEntry. */
   subagents?: AgentSubagentSnapshot[]
+  /** CLAUDE_CONFIG_DIR path reported by the managed hook script when the
+   *  agent runs against a non-default config dir (path string only — never
+   *  tokens). Absent for default installs and pre-update scripts. */
+  configDir?: string
 }
 
 /**
@@ -271,6 +278,9 @@ export function isFreshNonDoneAgentStatus(
 const VALID_STATES: ReadonlySet<string> = new Set<string>(AGENT_STATUS_STATES)
 /** Maximum character length for the agentType label. Truncated on parse. */
 export const AGENT_TYPE_MAX_LENGTH = 40
+/** Maximum character length for the reported configDir path. Generous enough
+ *  for real home-dir paths (Windows MAX_PATH) while bounding a hostile post. */
+export const AGENT_STATUS_CONFIG_DIR_MAX_LENGTH = 260
 
 /** Maximum subagent child rows carried per status entry. Bounds per-pane cache
  *  and IPC fanout against a runaway spawner. */
@@ -391,7 +401,8 @@ function normalizeAgentStatusObject(parsed: unknown): ParsedAgentStatusPayload |
     // Why: only meaningful on `done`. Coerce to undefined on other states so
     // the field doesn't leak stale truth through state transitions.
     interrupted: obj.interrupted === true && state === 'done' ? true : undefined,
-    subagents: normalizeSubagentsField(obj.subagents)
+    subagents: normalizeSubagentsField(obj.subagents),
+    configDir: normalizeOptionalField(obj.configDir, AGENT_STATUS_CONFIG_DIR_MAX_LENGTH)
   }
 }
 

@@ -188,7 +188,12 @@ export function buildWindowsAgentHookPostCommand(source: AgentHookSource): strin
 // form fields as the POSIX hook and reads the raw payload from stdin via
 // `--data-urlencode payload@-`, so UTF-8 (e.g. CJK prompts) survives byte-for-
 // byte without the code-page translation that previously forced PowerShell.
-export function buildWindowsAgentHookCurlPostCommand(source: AgentHookSource): string {
+export function buildWindowsAgentHookCurlPostCommand(
+  source: AgentHookSource,
+  // Extra `field=%VAR%` form fields. Batch-file context expands an undefined
+  // %VAR% to empty, which the server treats the same as an absent field.
+  extraFormFields: readonly string[] = []
+): string {
   return [
     '"%SystemRoot%\\System32\\curl.exe" -sS -X POST',
     `"http://127.0.0.1:%ORCA_AGENT_HOOK_PORT%/hook/${source}"`,
@@ -201,6 +206,7 @@ export function buildWindowsAgentHookCurlPostCommand(source: AgentHookSource): s
     '--data-urlencode "worktreeId=%ORCA_WORKTREE_ID%"',
     '--data-urlencode "env=%ORCA_AGENT_HOOK_ENV%"',
     '--data-urlencode "version=%ORCA_AGENT_HOOK_VERSION%"',
+    ...extraFormFields.map((field) => `--data-urlencode "${field}"`),
     '--data-urlencode "payload@-"',
     '>nul 2>&1'
   ].join(' ')
