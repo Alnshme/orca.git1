@@ -6,6 +6,7 @@ import type {
   RuntimeMobileSessionTabMove,
   RuntimeMobileSessionTabMoveResult,
   RuntimeMobileSessionTabsResult,
+  RuntimeSessionTabCloseReason,
   RuntimeTerminalClose,
   RuntimeTerminalSplit
 } from '../../../shared/runtime-types'
@@ -20,7 +21,7 @@ import { unwrapRuntimeRpcResult } from './runtime-rpc-client'
 import { parseRemoteRuntimePtyId } from './runtime-terminal-stream'
 import { toRuntimeWorktreeSelector } from './runtime-worktree-selector'
 import { recordWebSessionFocusIntent } from './web-session-focus-intent'
-import { recordWebSessionCloseIntent } from './web-session-close-intent'
+import { clearWebSessionCloseIntent, recordWebSessionCloseIntent } from './web-session-close-intent'
 import { recordWebSessionReorderIntent } from './web-session-reorder-intent'
 import { isWebTerminalSurfaceTabId, toHostSessionTabId } from './web-terminal-surface-id'
 
@@ -324,15 +325,17 @@ export async function activateWebRuntimeSessionTab(args: {
   tabId: string
   environmentId?: string | null
 }): Promise<boolean> {
-  return callWebRuntimeSessionTabMethod('session.tabs.activate', args)
+  return (await callWebRuntimeSessionTabMethod('session.tabs.activate', args)).ok
 }
 
 export async function closeWebRuntimeSessionTab(args: {
   worktreeId: string
   tabId: string
   environmentId?: string | null
-}): Promise<boolean> {
-  return callWebRuntimeSessionTabMethod('session.tabs.close', args)
+  reason?: RuntimeSessionTabCloseReason
+}): Promise<{ closed: boolean; refused: boolean }> {
+  const { ok, refused } = await callWebRuntimeSessionTabMethod('session.tabs.close', args)
+  return { closed: ok, refused }
 }
 
 export async function moveWebRuntimeSessionTab(
@@ -442,14 +445,15 @@ async function callWebRuntimeSessionTabMethod(
     worktreeId: string
     tabId: string
     environmentId?: string | null
+    reason?: RuntimeSessionTabCloseReason
   }
-): Promise<boolean> {
+): Promise<{ ok: boolean; refused: boolean }> {
   const environmentId =
     args.environmentId?.trim() ??
     useAppStore.getState().settings?.activeRuntimeEnvironmentId?.trim() ??
     null
   if (!environmentId || !isWebRuntimeSessionActive(environmentId)) {
-    return false
+    return { ok: false, refused: false }
   }
 
   if (method === 'session.tabs.close') {
@@ -482,21 +486,36 @@ async function callWebRuntimeSessionTabMethod(
       method,
       params: {
         worktree: toRuntimeWorktreeSelector(args.worktreeId),
-        tabId: hostTabId
+        tabId: hostTabId,
+        // Why: the host gates non-user close reasons on its own PTY liveness;
+        // older hosts strip the unknown field and keep legacy behavior.
+        ...(method === 'session.tabs.close' && args.reason ? { reason: args.reason } : {})
       },
       timeoutMs: 15_000
     })
-    unwrapRuntimeRpcResult(response as RuntimeRpcResponse<unknown>)
+    const result = unwrapRuntimeRpcResult(
+      response as RuntimeRpcResponse<{ closed?: boolean; refused?: boolean }>
+    )
+    const refused = method === 'session.tabs.close' && result?.refused === true
+    if (refused) {
+      // Why: the host kept the tab alive (its PTY is still connected) and
+      // republished the snapshot. Clear our close intent — under both the id we
+      // resolved and the statically-decoded one recorded up front — so the
+      // reconcile stops hiding the still-live tab and it reappears at once
+      // instead of after the 10s TTL. Then refresh so the snapshot re-adds it.
+      clearWebSessionCloseIntent(args.worktreeId, hostTabId)
+      clearWebSessionCloseIntent(args.worktreeId, toHostSessionTabId(args.tabId))
+    }
     if (method === 'session.tabs.close') {
       await refreshWebRuntimeSessionTabsSnapshot(environmentId, args.worktreeId)
     }
-    return true
+    return { ok: true, refused }
   } catch (error) {
     console.warn(
       `[web-runtime-session] failed to ${method === 'session.tabs.close' ? 'close' : 'activate'} tab:`,
       error instanceof Error ? error.message : String(error)
     )
-    return false
+    return { ok: false, refused: false }
   }
 }
 

@@ -23,6 +23,7 @@ import type { SubprocessHandle } from './session'
 import { checkPtySpawnHealth } from './pty-subprocess'
 import { createNoopDaemonFileLog, type DaemonFileLog } from './daemon-file-log'
 import { isTuiAgent } from '../../shared/tui-agent-config'
+import { isShellProcess } from '../../shared/shell-process-detection'
 import {
   PROTOCOL_VERSION,
   NOTIFY_PREFIX,
@@ -31,6 +32,7 @@ import {
   type HelloMessage,
   type DaemonRequest
 } from './types'
+import type { KillResponse } from './daemon-kill-request'
 
 export type DaemonServerOptions = {
   socketPath: string
@@ -550,6 +552,19 @@ export class DaemonServer {
       }
 
       case 'kill': {
+        // Why: last-ditch guard — an automated kill must not take down a
+        // session whose foreground is a live non-shell process (an agent at
+        // work). getForegroundProcess already returns null for dead sessions.
+        if (request.payload.intent === 'auto') {
+          const foreground = this.host.getForegroundProcess(request.payload.sessionId)
+          if (foreground && !isShellProcess(foreground)) {
+            this.log.log('session-kill-refused', {
+              sessionId: request.payload.sessionId,
+              foreground
+            })
+            return { refused: true } satisfies KillResponse
+          }
+        }
         const canceledPendingSpawn = this.cancelPendingPtySpawnPreparations(
           request.payload.sessionId
         )

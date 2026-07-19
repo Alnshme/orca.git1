@@ -155,6 +155,11 @@ export type RuntimeMobileSessionTerminalTab = {
   /** Per-tab view preference (terminal xterm vs native chat). Host-persisted so
    *  paired clients converge; clients still win during the optimistic echo window. */
   viewMode?: 'terminal' | 'chat'
+  /** Host-owned PTY lifecycle for this leaf, derived from the pty record's
+   *  `connected`/`lastExitCode`. `live` = connected; `exited` = a genuine
+   *  process death (exit code recorded); `disconnected` = gone without a clean
+   *  exit. Optional + additive: old clients/hosts ignore it (skew both ways). */
+  lifecycle?: 'live' | 'disconnected' | 'exited'
   isActive: boolean
 }
 
@@ -266,6 +271,11 @@ export type RuntimeMobileSessionTabMove =
 export type RuntimeMobileSessionTabMoveResult = {
   moved: true
 }
+
+// Why: lets the host tell a user's close from a client-lifecycle echo
+// ('pty-exit'/'cleanup') and adjudicate against its own PTY liveness.
+// Absent on the wire for legacy clients, which must keep legacy behavior.
+export type RuntimeSessionTabCloseReason = 'user' | 'pty-exit' | 'cleanup'
 
 export type RuntimeMobileSessionTabsSnapshot = {
   worktree: string

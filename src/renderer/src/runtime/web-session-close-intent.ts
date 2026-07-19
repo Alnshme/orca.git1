@@ -87,6 +87,22 @@ export function reconcileWebSessionCloseIntents(
   }
 }
 
+/**
+ * Drop a single recorded close intent. Used when the host REFUSES a lifecycle
+ * echo close (its PTY is still live): the tab must reappear immediately from the
+ * republished snapshot instead of staying hidden until the TTL expires.
+ */
+export function clearWebSessionCloseIntent(worktreeId: string, hostTabId: string): void {
+  const byTab = pendingCloseByWorktree.get(worktreeId)
+  if (!byTab) {
+    return
+  }
+  byTab.delete(hostTabId.trim())
+  if (byTab.size === 0) {
+    pendingCloseByWorktree.delete(worktreeId)
+  }
+}
+
 export function resetWebSessionCloseIntentForTests(): void {
   pendingCloseByWorktree.clear()
 }

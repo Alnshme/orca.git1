@@ -3763,4 +3763,59 @@ describe('terminal multiplex RPC', () => {
       vi.useRealTimers()
     }
   })
+
+  it('emits a typed exited frame before end on a genuine terminal exit', async () => {
+    const harness = startDesktopMultiplexSubscribe({
+      waitForTerminal: vi.fn().mockResolvedValue({
+        handle: 'terminal-1',
+        condition: 'exit',
+        satisfied: true,
+        status: 'exited',
+        exitCode: 42
+      } satisfies RuntimeTerminalWait)
+    })
+    await vi.waitFor(() =>
+      expect(harness.messages.some((msg) => JSON.parse(msg).result?.type === 'ready')).toBe(true)
+    )
+    sendDesktopMultiplexSubscribe(harness.handlers)
+    await vi.waitFor(() =>
+      expect(harness.messages.some((msg) => JSON.parse(msg).result?.type === 'exited')).toBe(true)
+    )
+    const results = harness.messages.map((msg) => JSON.parse(msg).result)
+    const exitedIndex = results.findIndex((r) => r?.type === 'exited' && r.streamId === 7)
+    const endIndex = results.findIndex((r) => r?.type === 'end' && r.streamId === 7)
+    expect(results[exitedIndex]).toMatchObject({ type: 'exited', streamId: 7, exitCode: 42 })
+    // The typed exit frame must precede the bare stream end.
+    expect(endIndex).toBeGreaterThan(exitedIndex)
+    harness.cleanups.get('terminal-multiplex:conn-desktop-first-paint')?.()
+    await harness.dispatchPromise
+  })
+
+  it('never emits an exited frame when the handle is stale (error + end only)', async () => {
+    const harness = startDesktopMultiplexSubscribe({
+      resolveLiveLeafForHandle: vi.fn(() => {
+        throw new Error('terminal_handle_stale')
+      })
+    })
+    await vi.waitFor(() =>
+      expect(harness.messages.some((msg) => JSON.parse(msg).result?.type === 'ready')).toBe(true)
+    )
+    sendDesktopMultiplexSubscribe(harness.handlers)
+    await vi.waitFor(() =>
+      expect(
+        harness.messages.some(
+          (msg) => JSON.parse(msg).result?.type === 'end' && JSON.parse(msg).result?.streamId === 7
+        )
+      ).toBe(true)
+    )
+    const results = harness.messages.map((msg) => JSON.parse(msg).result)
+    expect(results.some((r) => r?.type === 'exited')).toBe(false)
+    expect(
+      results.some(
+        (r) => r?.type === 'error' && r.streamId === 7 && r.message === 'terminal_handle_stale'
+      )
+    ).toBe(true)
+    harness.cleanups.get('terminal-multiplex:conn-desktop-first-paint')?.()
+    await harness.dispatchPromise
+  })
 })
