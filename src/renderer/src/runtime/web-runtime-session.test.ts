@@ -14,6 +14,10 @@ import {
   setWebRuntimeTabProps,
   splitWebRuntimeTerminal
 } from './web-runtime-session'
+import {
+  isWebSessionCloseIntentPending,
+  resetWebSessionCloseIntentForTests
+} from './web-session-close-intent'
 
 const mocks = vi.hoisted(() => ({
   getState: vi.fn(),
@@ -844,7 +848,7 @@ describe('web runtime session tab actions', () => {
         worktreeId: WORKTREE_ID,
         tabId: 'local-browser-unified'
       })
-    ).resolves.toBe(true)
+    ).resolves.toEqual({ closed: true, refused: false })
 
     expect(runtimeCall).toHaveBeenNthCalledWith(1, {
       selector: ENVIRONMENT_ID,
@@ -897,13 +901,13 @@ describe('web runtime session tab actions', () => {
         tabId: 'local-browser-unified',
         reason: 'pty-exit'
       })
-    ).resolves.toBe(true)
+    ).resolves.toEqual({ closed: true, refused: false })
     await expect(
       closeWebRuntimeSessionTab({
         worktreeId: WORKTREE_ID,
         tabId: 'local-browser-unified'
       })
-    ).resolves.toBe(true)
+    ).resolves.toEqual({ closed: true, refused: false })
 
     expect(runtimeCall).toHaveBeenNthCalledWith(1, {
       selector: ENVIRONMENT_ID,
@@ -920,6 +924,64 @@ describe('web runtime session tab actions', () => {
     const reasonlessParams = runtimeCall.mock.calls[2]?.[0]?.params as Record<string, unknown>
     expect(reasonlessParams).toMatchObject({ tabId: 'host-browser-unified' })
     expect('reason' in reasonlessParams).toBe(false)
+  })
+
+  it('clears the close intent when the host refuses a still-live lifecycle close', async () => {
+    resetWebSessionCloseIntentForTests()
+    mocks.resolveHostSessionTabIdForWebSessionTab.mockReturnValue(null)
+    const runtimeCall = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'close', ok: true, result: { closed: true, refused: true } })
+      .mockResolvedValueOnce({ id: 'list', ok: true, result: makeSnapshot() })
+    vi.stubGlobal('window', {
+      api: {
+        runtimeEnvironments: {
+          call: runtimeCall
+        }
+      }
+    })
+
+    await expect(
+      closeWebRuntimeSessionTab({
+        worktreeId: WORKTREE_ID,
+        tabId: 'host-tab-x',
+        reason: 'pty-exit'
+      })
+    ).resolves.toEqual({ closed: true, refused: true })
+
+    // Intent is cleared so the republished snapshot re-materializes the live tab
+    // immediately instead of hiding it until the 10s TTL.
+    expect(isWebSessionCloseIntentPending(WORKTREE_ID, 'host-tab-x', Date.now())).toBe(false)
+    resetWebSessionCloseIntentForTests()
+  })
+
+  it('keeps the close intent pending for an accepted (non-refused) close', async () => {
+    resetWebSessionCloseIntentForTests()
+    mocks.resolveHostSessionTabIdForWebSessionTab.mockReturnValue(null)
+    const runtimeCall = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'close', ok: true, result: { closed: true } })
+      .mockResolvedValueOnce({ id: 'list', ok: true, result: makeSnapshot() })
+    vi.stubGlobal('window', {
+      api: {
+        runtimeEnvironments: {
+          call: runtimeCall
+        }
+      }
+    })
+
+    await expect(
+      closeWebRuntimeSessionTab({
+        worktreeId: WORKTREE_ID,
+        tabId: 'host-tab-y',
+        reason: 'pty-exit'
+      })
+    ).resolves.toEqual({ closed: true, refused: false })
+
+    // An accepted close keeps the intent so the reconcile still suppresses the
+    // flash-back until the host snapshot confirms the tab is gone.
+    expect(isWebSessionCloseIntentPending(WORKTREE_ID, 'host-tab-y', Date.now())).toBe(true)
+    resetWebSessionCloseIntentForTests()
   })
 })
 
