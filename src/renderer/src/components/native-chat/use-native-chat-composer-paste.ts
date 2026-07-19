@@ -1,4 +1,5 @@
 import { useCallback, useRef } from 'react'
+import type { DragEventHandler } from 'react'
 import { translate } from '@/i18n/i18n'
 import { extractIpcErrorMessage } from '@/lib/ipc-error'
 import type { AgentType } from '../../../../shared/agent-status-types'
@@ -8,6 +9,13 @@ import {
   nativeChatWorktreeNotReadyNotice,
   type NativeChatAttachmentOwner
 } from './native-chat-attachment-upload'
+import {
+  formatWorkspaceFilePathsForChat,
+  getWorkspaceFileDragRejectionMessage,
+  readWorkspaceFileDragPaths,
+  WORKSPACE_FILE_PATHS_MIME,
+  WORKSPACE_FILE_PATH_MIME
+} from '@/lib/workspace-file-drag'
 
 export type UseNativeChatComposerPasteArgs = {
   agent: AgentType
@@ -40,6 +48,10 @@ function clipboardEventHasImage(event: ClipboardEventLike): boolean {
   return Array.from(data.items).some((item) => item.type.startsWith('image/'))
 }
 
+function hasWorkspaceFileDragData(types: readonly string[]): boolean {
+  return types.includes(WORKSPACE_FILE_PATH_MIME) || types.includes(WORKSPACE_FILE_PATHS_MIME)
+}
+
 /**
  * Clipboard-paste behavior for the native chat composer: a clipboard image
  * becomes an attachment (TUI parity), otherwise text is inserted at the caret.
@@ -59,6 +71,8 @@ export function useNativeChatComposerPaste({
   setNotice
 }: UseNativeChatComposerPasteArgs): {
   handlePaste: (event: ClipboardEventLike) => void
+  onDragOver: DragEventHandler<HTMLDivElement>
+  onDrop: DragEventHandler<HTMLDivElement>
   pasteFromClipboard: () => void
 } {
   // Re-read the live disabled state after the async clipboard round-trip:
@@ -194,5 +208,38 @@ export function useNativeChatComposerPaste({
     setNotice
   ])
 
-  return { handlePaste, pasteFromClipboard }
+  const onDragOver = useCallback<DragEventHandler<HTMLDivElement>>(
+    (event) => {
+      if (disabled || !hasWorkspaceFileDragData(event.dataTransfer.types)) {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      event.dataTransfer.dropEffect = 'copy'
+    },
+    [disabled]
+  )
+
+  const onDrop = useCallback<DragEventHandler<HTMLDivElement>>(
+    (event) => {
+      if (disabled || !hasWorkspaceFileDragData(event.dataTransfer.types)) {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      const result = readWorkspaceFileDragPaths(event.dataTransfer)
+      if (result.status === 'rejected') {
+        setNotice(getWorkspaceFileDragRejectionMessage(result.reason))
+        return
+      }
+      if (result.paths.length === 0) {
+        return
+      }
+      insertTypedText(formatWorkspaceFilePathsForChat(result.paths))
+      setNotice(null)
+    },
+    [disabled, insertTypedText, setNotice]
+  )
+
+  return { handlePaste, onDragOver, onDrop, pasteFromClipboard }
 }

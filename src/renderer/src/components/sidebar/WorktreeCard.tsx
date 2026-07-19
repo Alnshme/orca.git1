@@ -48,6 +48,7 @@ import {
 } from './WorktreeCardMeta'
 import { WorktreeCardPortsDetails, WorktreeCardPortsTrigger } from './WorktreeCardPorts'
 import { writeWorkspaceDragData } from './workspace-status'
+import { WORKSPACE_FILE_PATHS_MIME, encodeWorkspaceFilePaths } from '@/lib/workspace-file-drag'
 import {
   getWorktreeCardPrDisplay,
   isCachedMergedBranchPRCurrentForWorktree
@@ -1017,9 +1018,18 @@ const WorktreeCard = React.memo(function WorktreeCard({
           ? selectedWorktrees.map((item) => item.id)
           : worktree.id
       writeWorkspaceDragData(event.dataTransfer, dragIds)
+      const selectedDraggedPaths =
+        Array.isArray(dragIds) && selectedWorktrees
+          ? selectedWorktrees.filter((item) => dragIds.includes(item.id)).map((item) => item.path)
+          : [worktree.path]
+      const draggedPaths = selectedDraggedPaths.length > 0 ? selectedDraggedPaths : [worktree.path]
+      event.dataTransfer.setData(WORKSPACE_FILE_PATHS_MIME, encodeWorkspaceFilePaths(draggedPaths))
+      // Workspace drags can reorder cards (move) or insert their paths into
+      // another surface such as native chat (copy).
+      event.dataTransfer.effectAllowed = 'copyMove'
       onCardDragStart?.(event, worktree.id, Array.isArray(dragIds) ? dragIds : [dragIds])
     },
-    [isDeleting, isMultiSelected, onCardDragStart, selectedWorktrees, worktree.id]
+    [isDeleting, isMultiSelected, onCardDragStart, selectedWorktrees, worktree.id, worktree.path]
   )
 
   const handleDragEnd = useCallback(

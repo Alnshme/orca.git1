@@ -134,8 +134,7 @@ export const NativeChatComposer = forwardRef<NativeChatComposerHandle, NativeCha
       return { ptyId: targetPtyId, settings: getSettingsForAgentTabRuntimeOwner(terminalTabId) }
     }, [targetPtyId, terminalTabId])
 
-    const hasPty = targetPtyId !== null
-    const disabled = !hasPty || !canSend
+    const disabled = targetPtyId === null || !canSend
 
     const syncCaret = useCallback((el: HTMLTextAreaElement) => {
       setCaret(el.selectionStart ?? el.value.length)
@@ -152,7 +151,7 @@ export const NativeChatComposer = forwardRef<NativeChatComposerHandle, NativeCha
         setNotice
       })
     const sendButtonDisabled = isWorking
-      ? !hasPty || !onStop
+      ? targetPtyId === null || !onStop
       : disabled || (draft.trim() === '' && imageAttachments.length === 0)
 
     const insertTypedText = useCallback(
@@ -194,7 +193,7 @@ export const NativeChatComposer = forwardRef<NativeChatComposerHandle, NativeCha
       setNotice
     })
 
-    const { handlePaste, pasteFromClipboard } = useNativeChatComposerPaste({
+    const { handlePaste, onDragOver, onDrop, pasteFromClipboard } = useNativeChatComposerPaste({
       agent,
       disabled,
       caret,
@@ -388,7 +387,7 @@ export const NativeChatComposer = forwardRef<NativeChatComposerHandle, NativeCha
         textareaRef={textareaRef}
         draft={draft}
         disabled={disabled}
-        hasPty={hasPty}
+        hasPty={targetPtyId !== null}
         canSend={canSend}
         autocomplete={autocomplete}
         activeSuggestion={activeSuggestion}
@@ -409,6 +408,8 @@ export const NativeChatComposer = forwardRef<NativeChatComposerHandle, NativeCha
         onTextareaSelect={syncCaret}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
         onChooseSlash={chooseSlash}
         onAcceptMention={() => {
           if (autocomplete.mode !== 'mention') {
