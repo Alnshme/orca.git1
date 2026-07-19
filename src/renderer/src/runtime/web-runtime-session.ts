@@ -21,7 +21,7 @@ import { unwrapRuntimeRpcResult } from './runtime-rpc-client'
 import { parseRemoteRuntimePtyId } from './runtime-terminal-stream'
 import { toRuntimeWorktreeSelector } from './runtime-worktree-selector'
 import { recordWebSessionFocusIntent } from './web-session-focus-intent'
-import { recordWebSessionCloseIntent } from './web-session-close-intent'
+import { clearWebSessionCloseIntent, recordWebSessionCloseIntent } from './web-session-close-intent'
 import { recordWebSessionReorderIntent } from './web-session-reorder-intent'
 import { isWebTerminalSurfaceTabId, toHostSessionTabId } from './web-terminal-surface-id'
 
@@ -455,6 +455,7 @@ async function callWebRuntimeSessionTabMethod(
     return false
   }
 
+  const immediateHostTabId = toHostSessionTabId(args.tabId)
   if (method === 'session.tabs.close') {
     // Why: the caller prunes the local mirror synchronously, but the precise
     // host id resolution below sits behind an async import. A host snapshot
@@ -462,7 +463,7 @@ async function callWebRuntimeSessionTabMethod(
     // intent exists to suppress it (the immediate "flash back"). Record a
     // best-effort intent synchronously now — the resolved-id record below then
     // covers any id the static decode couldn't recover.
-    recordWebSessionCloseIntent(args.worktreeId, toHostSessionTabId(args.tabId), Date.now())
+    recordWebSessionCloseIntent(args.worktreeId, immediateHostTabId, Date.now())
   }
 
   try {
@@ -492,8 +493,18 @@ async function callWebRuntimeSessionTabMethod(
       },
       timeoutMs: 15_000
     })
-    unwrapRuntimeRpcResult(response as RuntimeRpcResponse<unknown>)
+    const result = unwrapRuntimeRpcResult(
+      response as RuntimeRpcResponse<{ refused?: true } | undefined>
+    )
     if (method === 'session.tabs.close') {
+      if (result?.refused === true) {
+        // Why: the host kept an authoritative live PTY. Stop hiding its mirror
+        // and let the unchanged replacement snapshot pass the freshness gate.
+        clearWebSessionCloseIntent(args.worktreeId, immediateHostTabId)
+        clearWebSessionCloseIntent(args.worktreeId, hostTabId)
+        const { acceptReplayedWebSessionTabsSnapshot } = await import('./web-session-tabs-sync')
+        acceptReplayedWebSessionTabsSnapshot(environmentId, args.worktreeId)
+      }
       await refreshWebRuntimeSessionTabsSnapshot(environmentId, args.worktreeId)
     }
     return true

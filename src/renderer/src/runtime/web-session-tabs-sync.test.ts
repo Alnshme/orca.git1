@@ -11,6 +11,7 @@ import {
   resetWebSessionFocusIntentForTests
 } from './web-session-focus-intent'
 import {
+  clearWebSessionCloseIntent,
   recordWebSessionCloseIntent,
   resetWebSessionCloseIntentForTests
 } from './web-session-close-intent'
@@ -279,6 +280,38 @@ describe('applyWebSessionTabsSnapshot', () => {
       NOW + 2
     )
     expect((reopened.tabsByWorktree?.[WT] ?? []).map((tab) => tab.id)).toContain(
+      toWebTerminalSurfaceTabId('host-tab-1')
+    )
+  })
+
+  it('reapplies an unchanged host snapshot after a lifecycle close is refused', () => {
+    const surface = {
+      type: 'terminal' as const,
+      id: HOST_SURFACE_ID,
+      parentTabId: 'host-tab-1',
+      leafId: LEAF_ID,
+      title: 'Terminal',
+      status: 'ready' as const,
+      terminal: 'term_host',
+      isActive: true
+    }
+    const authoritative = makeSnapshot([surface], { snapshotVersion: 6 })
+
+    const initial = makeState()
+    recordWebSessionCloseIntent(WT, 'host-tab-1', NOW)
+    const hiddenPatch = applyFreshWebSessionTabsSnapshot(initial, authoritative, ENV, NOW)
+    const hidden = { ...initial, ...(hiddenPatch as Partial<WebSessionTabsSyncState>) }
+    expect((hidden.tabsByWorktree[WT] ?? []).map((tab) => tab.id)).not.toContain(
+      toWebTerminalSurfaceTabId('host-tab-1')
+    )
+
+    // The host vetoed lifecycle cleanup because the PTY is still live. Its
+    // unchanged snapshot must become usable immediately, without a new publish.
+    clearWebSessionCloseIntent(WT, 'host-tab-1')
+    acceptReplayedWebSessionTabsSnapshot(ENV, WT)
+    const restoredPatch = applyFreshWebSessionTabsSnapshot(hidden, authoritative, ENV, NOW + 1)
+    const restored = { ...hidden, ...(restoredPatch as Partial<WebSessionTabsSyncState>) }
+    expect((restored.tabsByWorktree[WT] ?? []).map((tab) => tab.id)).toContain(
       toWebTerminalSurfaceTabId('host-tab-1')
     )
   })

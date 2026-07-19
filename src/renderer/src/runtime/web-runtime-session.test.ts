@@ -14,6 +14,10 @@ import {
   setWebRuntimeTabProps,
   splitWebRuntimeTerminal
 } from './web-runtime-session'
+import {
+  isWebSessionCloseIntentPending,
+  resetWebSessionCloseIntentForTests
+} from './web-session-close-intent'
 
 const mocks = vi.hoisted(() => ({
   getState: vi.fn(),
@@ -23,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   setRemoteBrowserPageHandle: vi.fn(),
   focusBrowserTabInWorktree: vi.fn(),
   applyFreshWebSessionTabsSnapshot: vi.fn(),
+  acceptReplayedWebSessionTabsSnapshot: vi.fn(),
   resolveHostSessionTabIdForWebSessionTab: vi.fn(),
   trackTerminalPaneSplit: vi.fn(),
   getRuntimeEnvironmentIdForWorktree: vi.fn()
@@ -36,6 +41,7 @@ vi.mock('../store', () => ({
 }))
 
 vi.mock('./web-session-tabs-sync', () => ({
+  acceptReplayedWebSessionTabsSnapshot: mocks.acceptReplayedWebSessionTabsSnapshot,
   applyFreshWebSessionTabsSnapshot: mocks.applyFreshWebSessionTabsSnapshot,
   applyWebSessionTabsStorePatch: (buildPatch: (state: unknown) => unknown) =>
     mocks.setState(buildPatch),
@@ -52,6 +58,8 @@ vi.mock('@/lib/worktree-runtime-owner', () => ({
 
 const ENVIRONMENT_ID = 'web-env-1'
 const WORKTREE_ID = 'repo::/worktree'
+
+afterEach(() => resetWebSessionCloseIntentForTests())
 
 function makeSnapshot(): RuntimeMobileSessionTabsResult {
   return {
@@ -920,6 +928,46 @@ describe('web runtime session tab actions', () => {
     const reasonlessParams = runtimeCall.mock.calls[2]?.[0]?.params as Record<string, unknown>
     expect(reasonlessParams).toMatchObject({ tabId: 'host-browser-unified' })
     expect('reason' in reasonlessParams).toBe(false)
+  })
+
+  it('restores reconciliation authority when the host refuses a lifecycle close', async () => {
+    const authoritative = makeSnapshot()
+    authoritative.snapshotVersion = 6
+    const runtimeCall = vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: 'close',
+        ok: true,
+        result: { closed: true, refused: true }
+      })
+      .mockResolvedValueOnce({ id: 'list', ok: true, result: authoritative })
+
+    vi.stubGlobal('window', {
+      api: {
+        runtimeEnvironments: {
+          call: runtimeCall
+        }
+      }
+    })
+
+    await expect(
+      closeWebRuntimeSessionTab({
+        worktreeId: WORKTREE_ID,
+        tabId: 'local-browser-unified',
+        reason: 'pty-exit'
+      })
+    ).resolves.toBe(true)
+
+    expect(isWebSessionCloseIntentPending(WORKTREE_ID, 'host-browser-unified', Date.now())).toBe(
+      false
+    )
+    expect(mocks.acceptReplayedWebSessionTabsSnapshot).toHaveBeenCalledWith(
+      ENVIRONMENT_ID,
+      WORKTREE_ID
+    )
+    expect(mocks.acceptReplayedWebSessionTabsSnapshot.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.applyFreshWebSessionTabsSnapshot.mock.invocationCallOrder[0]!
+    )
   })
 })
 
