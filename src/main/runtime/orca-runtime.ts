@@ -2273,6 +2273,12 @@ export class OrcaRuntimeService {
   private ptyForegroundAgentRefreshes = new Map<string, PtyForegroundAgentRefresh>()
   private ptyDelayedForegroundSnapshotTitleObservations = new Map<string, number>()
   private _orchestrationDb: OrchestrationDb | null = null
+  // Why: a failed delayed Enter leaves the payload editable. Retain the exact
+  // PTY/message attempt until submission or teardown proves a safe boundary.
+  private orchestrationDeliveriesInFlight = new Map<
+    string,
+    { ptyId: string; messageIds: string[]; submissionConfirmed: boolean }
+  >()
   private messageWaitersByHandle = new Map<string, Set<MessageWaiter>>()
   // Why: mobile clients subscribe to terminal output via terminal.subscribe.
   // These listeners fire on every onPtyData call, enabling real-time streaming
@@ -6705,10 +6711,18 @@ export class OrcaRuntimeService {
       pty.lastOscTitle = normalizedTitle
       pty.lastOscTitleAt = observedAt
       pty.lastAgentStatus = agentStatus
+      if (agentStatus !== null) {
+        this.confirmOrchestrationDeliveryForPty(
+          ptyId,
+          prevStatus === 'idle' && agentStatus !== 'idle'
+        )
+      }
       this.setPtyManagementTitleFromObservedTitle(pty, normalizedTitle, observedAt)
       ptyRecordChanged = prevTitle !== normalizedTitle || prevStatus !== agentStatus
       if (agentStatus === 'idle' && prevStatus !== 'idle') {
         this.resolvePtyTuiIdleWaiters(pty, ptyId)
+        // Why: renderer-leaf delivery never sees synthetic background PTY handles.
+        this.deliverPendingMessagesToPty(pty)
       }
       const shouldDelayMobileSnapshot =
         ptyRecordChanged &&
@@ -9090,6 +9104,7 @@ export class OrcaRuntimeService {
   }
 
   onPtyExit(ptyId: string, exitCode: number): void {
+    this.clearOrchestrationDeliveryForPty(ptyId)
     this.advancePtyLifecycleGeneration(ptyId)
     advertisedUrlWatcher.unbindPty(ptyId)
     // Clean up new mobile state for this PTY
@@ -21778,6 +21793,7 @@ export class OrcaRuntimeService {
 
   private dropDisconnectedPtyRecord(ptyId: string): void {
     // Why: pruning can remove a PTY without the normal exit callback.
+    this.clearOrchestrationDeliveryForPty(ptyId)
     this.advancePtyLifecycleGeneration(ptyId)
     this.ptysById.delete(ptyId)
     this.recentPtyOutputById.delete(ptyId)
@@ -23008,6 +23024,15 @@ export class OrcaRuntimeService {
 
   deliverPendingMessagesForHandle(handle: string): void {
     try {
+      // Why: synthetic background-PTY handles never appear as renderer leaves, so
+      // resolve the retained PTY identity before falling back to leaf delivery.
+      const livePty = this.getLivePtyForHandle(handle)
+      if (livePty) {
+        if (livePty.pty.connected && livePty.pty.lastAgentStatus === 'idle') {
+          this.deliverPendingMessagesToPty(livePty.pty)
+        }
+        return
+      }
       const { leaf } = this.getLiveLeafForHandle(handle)
       if (leaf.lastAgentStatus === 'idle') {
         this.deliverPendingMessages(leaf)
@@ -23609,38 +23634,87 @@ export class OrcaRuntimeService {
   // into the PTY. This is event-driven (no polling) because the runtime owns
   // both the message store and terminal status detection.
   private deliverPendingMessages(leaf: RuntimeLeafRecord): void {
-    if (!this._orchestrationDb) {
+    const handle = this.handleByLeafKey.get(this.getLeafKey(leaf.tabId, leaf.leafId))
+    if (!handle || !leaf.ptyId) {
       return
     }
+    const tabTitle = this.tabs.get(leaf.tabId)?.title
+    this.deliverPendingMessagesToTarget({
+      handle,
+      ptyId: leaf.ptyId,
+      isWritable: () => leaf.writable,
+      isCursorAgent: isCursorAgentOrchestrationTarget(leaf, tabTitle)
+    })
+  }
 
-    const handle = this.handleByLeafKey.get(this.getLeafKey(leaf.tabId, leaf.leafId))
+  // Why: background PTYs start with synthetic handles; delivery must reuse the retained
+  // handle identity so the message target survives later renderer adoption.
+  private deliverPendingMessagesToPty(pty: RuntimePtyWorktreeRecord): void {
+    const handle = this.handleByPtyId.get(pty.ptyId) ?? this.findHandleForPtyRecord(pty.ptyId)
     if (!handle) {
       return
     }
+    // Why: an adopted same-handle leaf owns delivery so PTY+leaf idle paths do not double-inject.
+    // A different-handle leaf on the same ptyId must not suppress PTY delivery.
+    const leafOwnsSameHandle = this.getLeavesForPty(pty.ptyId).some(
+      (leaf) => this.handleByLeafKey.get(this.getLeafKey(leaf.tabId, leaf.leafId)) === handle
+    )
+    if (leafOwnsSameHandle) {
+      return
+    }
+    this.deliverPendingMessagesToTarget({
+      handle,
+      ptyId: pty.ptyId,
+      isWritable: () => pty.connected,
+      isCursorAgent: [pty.lastOscTitle, pty.managementTitle, pty.title].some(isCursorAgentTitle)
+    })
+  }
 
-    const unread = this._orchestrationDb.getUndeliveredUnreadMessages(handle)
+  private deliverPendingMessagesToTarget(target: {
+    handle: string
+    ptyId: string
+    isWritable: () => boolean
+    isCursorAgent: boolean
+  }): void {
+    if (!this._orchestrationDb) {
+      return
+    }
+    const existingDelivery = this.orchestrationDeliveriesInFlight.get(target.handle)
+    if (existingDelivery) {
+      if (existingDelivery.ptyId === target.ptyId) {
+        return
+      }
+      // Why: a replacement PTY cannot contain the old editable prompt, so the
+      // persisted rows may be attempted against the new target identity.
+      this.orchestrationDeliveriesInFlight.delete(target.handle)
+    }
+
+    const unread = this._orchestrationDb.getUndeliveredUnreadMessages(target.handle)
     if (unread.length === 0) {
       return
     }
 
-    if (!leaf.writable || !leaf.ptyId) {
+    if (!target.isWritable()) {
       return
     }
 
+    // Query before writing: a database failure must not leave payload text in
+    // the prompt without enough state to determine how it was submitted.
+    const isActiveCoordinator =
+      this._orchestrationDb.getActiveCoordinatorRun()?.coordinator_handle === target.handle
     const payload = formatMessagesForInjection(unread)
-    const wrote = this.ptyController?.write(leaf.ptyId, payload) ?? false
+    const wrote = this.ptyController?.write(target.ptyId, payload) ?? false
     if (!wrote) {
       return
     }
 
     // The active coordinator prompt is user-owned input, so push-on-idle must not synthesize Enter.
-    if (this._orchestrationDb.getActiveCoordinatorRun()?.coordinator_handle === handle) {
+    if (isActiveCoordinator) {
       this._orchestrationDb.markAsDelivered(unread.map((m) => m.id))
       return
     }
 
-    const tabTitle = this.tabs.get(leaf.tabId)?.title
-    if (isCursorAgentOrchestrationTarget(leaf, tabTitle)) {
+    if (target.isCursorAgent) {
       // Why: Cursor Agent treats injected PTY text as editable prompt input.
       // Push-on-idle may surface the message, but submitting it must stay
       // under user control.
@@ -23659,22 +23733,69 @@ export class OrcaRuntimeService {
     // consumed this message." Flipping `read` on push-on-idle would hide the
     // message from the coordinator's next `check --unread`, which is the
     // exact bug feedback #2 reported. The two bits must stay independent.
-    const ptyId = leaf.ptyId
+    const { ptyId } = target
+    const messageIds = unread.map((m) => m.id)
+    const delivery = { ptyId, messageIds, submissionConfirmed: false }
+    this.orchestrationDeliveriesInFlight.set(target.handle, delivery)
     setTimeout(() => {
       try {
-        if (!leaf.writable) {
+        if (
+          this.orchestrationDeliveriesInFlight.get(target.handle) !== delivery ||
+          delivery.submissionConfirmed
+        ) {
+          return
+        }
+        if (!target.isWritable()) {
           return
         }
         const submitted = this.ptyController?.write(ptyId, '\r') ?? false
         if (submitted) {
-          this._orchestrationDb?.markAsDelivered(unread.map((m) => m.id))
+          delivery.submissionConfirmed = true
+          this._orchestrationDb?.markAsDelivered(messageIds)
+          if (this.orchestrationDeliveriesInFlight.get(target.handle) === delivery) {
+            this.orchestrationDeliveriesInFlight.delete(target.handle)
+          }
         }
       } catch {
-        // Terminal may have closed during the delay — messages stay queued
-        // (delivered_at still NULL) and will be re-delivered on the next
-        // idle transition.
+        // Keep the attempt reserved: the payload may still be editable. A
+        // working transition confirms manual submission; PTY teardown clears it.
       }
     }, 500)
+  }
+
+  private confirmOrchestrationDeliveryForPty(ptyId: string, submissionObserved: boolean): void {
+    if (!this._orchestrationDb) {
+      return
+    }
+    for (const [handle, delivery] of this.orchestrationDeliveriesInFlight) {
+      if (delivery.ptyId !== ptyId) {
+        continue
+      }
+      if (submissionObserved) {
+        // Cancel the delayed Enter before touching SQLite: persistence can be
+        // retried, but terminal input cannot be safely replayed.
+        delivery.submissionConfirmed = true
+      }
+      if (!delivery.submissionConfirmed) {
+        continue
+      }
+      try {
+        this._orchestrationDb.markAsDelivered(delivery.messageIds)
+        if (this.orchestrationDeliveriesInFlight.get(handle) === delivery) {
+          this.orchestrationDeliveriesInFlight.delete(handle)
+        }
+      } catch {
+        // Preserve the reservation until a later status transition or teardown.
+      }
+    }
+  }
+
+  private clearOrchestrationDeliveryForPty(ptyId: string): void {
+    for (const [handle, delivery] of this.orchestrationDeliveriesInFlight) {
+      if (delivery.ptyId === ptyId) {
+        this.orchestrationDeliveriesInFlight.delete(handle)
+      }
+    }
   }
 
   private resolveWaiter(waiter: TerminalWaiter, result: RuntimeTerminalWait): void {
