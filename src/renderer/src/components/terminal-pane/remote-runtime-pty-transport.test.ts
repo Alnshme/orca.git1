@@ -942,6 +942,40 @@ describe('createRemoteRuntimePtyTransport', () => {
     expect(transport.getPtyId()).toBeNull()
   })
 
+  it('routes a no_connected_pty error to onMirrorRetired, never onPtyExit', async () => {
+    // Why: `no_connected_pty` is a transport-level gone (the host has no live
+    // PTY behind this handle right now), not a genuine process death — the spec
+    // test matrix requires it retire the mirror, never close the tab.
+    const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
+    const onPtyExit = vi.fn()
+    const onMirrorRetired = vi.fn()
+    const transport = createRemoteRuntimePtyTransport('env-1', {
+      worktreeId: 'wt-1',
+      tabId: 'tab-1',
+      leafId: 'pane:1',
+      onPtyExit,
+      onMirrorRetired
+    })
+
+    transport.attach({
+      existingPtyId: 'remote:env-1@@terminal-x',
+      cols: 80,
+      rows: 24,
+      callbacks: {}
+    })
+    await vi.waitFor(() => expect(subscriptionSendBinary).toHaveBeenCalled())
+    const { streamId } = latestSubscribePayload()
+
+    subscriptionCallbacks?.onResponse({
+      ok: true,
+      result: { type: 'error', streamId, message: 'no_connected_pty' }
+    })
+
+    expect(onMirrorRetired).toHaveBeenCalledWith('remote:env-1@@terminal-x')
+    expect(onPtyExit).not.toHaveBeenCalled()
+    expect(transport.getPtyId()).toBeNull()
+  })
+
   it('routes a bare stream end to onMirrorRetired, never onPtyExit', async () => {
     const { createRemoteRuntimePtyTransport } = await import('./remote-runtime-pty-transport')
     const onPtyExit = vi.fn()
