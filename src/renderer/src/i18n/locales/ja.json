@@ -3012,7 +3012,10 @@
             "b8f4a2c1d0e3": "{{value0}} 件の孤立",
             "c7e3b1a0d9f2": "孤立した terminal {{value0}} 件を終了",
             "d8f4c2b1e0a3": "孤立した terminals {{value0}} 件を終了",
-            "e9a5d3c2b1f0": "{{value0}} を終了しますか？"
+            "e9a5d3c2b1f0": "{{value0}} を終了しますか？",
+            "0f41c4e8d1": "Move Resource Manager",
+            "b2f6b4c0b4": "Reset Resource Manager position",
+            "17a6a2c4f3": "Close Resource Manager"
           },
           "SshStatusSegment": {
             "3ad70e0365": "リモートホストを管理…",
