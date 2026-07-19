@@ -24,6 +24,12 @@ export const ActivateTab = WorktreeTabSelector.extend({
   notifyClients: OptionalBoolean
 })
 
+export const CloseTab = ActivateTab.extend({
+  // Why: optional so legacy clients that omit the close reason still validate;
+  // the host treats a missing reason as an explicit (user-equivalent) close.
+  reason: z.enum(['user', 'pty-exit', 'cleanup']).optional()
+})
+
 export type TerminalPaneLayoutNodeInput =
   | { type: 'leaf'; leafId: string }
   | {

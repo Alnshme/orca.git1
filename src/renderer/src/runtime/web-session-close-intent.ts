@@ -36,6 +36,17 @@ export function recordWebSessionCloseIntent(
   byTab.set(trimmed, { recordedAt: now })
 }
 
+export function clearWebSessionCloseIntent(worktreeId: string, hostTabId: string): void {
+  const byTab = pendingCloseByWorktree.get(worktreeId)
+  if (!byTab) {
+    return
+  }
+  byTab.delete(hostTabId.trim())
+  if (byTab.size === 0) {
+    pendingCloseByWorktree.delete(worktreeId)
+  }
+}
+
 /**
  * Whether a host tab should be hidden because the client is closing it. Expired
  * intents are dropped (the close never confirmed — let the tab reappear rather

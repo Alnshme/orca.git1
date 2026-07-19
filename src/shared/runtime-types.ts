@@ -267,6 +267,11 @@ export type RuntimeMobileSessionTabMoveResult = {
   moved: true
 }
 
+// Why: lets the host tell a user's close from a client-lifecycle echo
+// ('pty-exit'/'cleanup') and adjudicate against its own PTY liveness.
+// Absent on the wire for legacy clients, which must keep legacy behavior.
+export type RuntimeSessionTabCloseReason = 'user' | 'pty-exit' | 'cleanup'
+
 export type RuntimeMobileSessionTabsSnapshot = {
   worktree: string
   publicationEpoch: string

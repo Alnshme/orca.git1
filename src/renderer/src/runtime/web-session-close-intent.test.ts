@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  clearWebSessionCloseIntent,
   isWebSessionCloseIntentPending,
   reconcileWebSessionCloseIntents,
   recordWebSessionCloseIntent,
@@ -34,6 +35,16 @@ describe('web session close intent', () => {
   it('scopes intents per worktree', () => {
     recordWebSessionCloseIntent(WT, 'host-tab-1', 1000)
     expect(isWebSessionCloseIntentPending('other::/wt', 'host-tab-1', 1000)).toBe(false)
+  })
+
+  it('clears only the refused host tab intent', () => {
+    recordWebSessionCloseIntent(WT, 'host-tab-1', 1000)
+    recordWebSessionCloseIntent(WT, 'host-tab-2', 1000)
+
+    clearWebSessionCloseIntent(WT, 'host-tab-1')
+
+    expect(isWebSessionCloseIntentPending(WT, 'host-tab-1', 1000)).toBe(false)
+    expect(isWebSessionCloseIntentPending(WT, 'host-tab-2', 1000)).toBe(true)
   })
 
   it('ignores empty ids', () => {
