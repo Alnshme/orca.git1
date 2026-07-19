@@ -155,6 +155,11 @@ export type RuntimeMobileSessionTerminalTab = {
   /** Per-tab view preference (terminal xterm vs native chat). Host-persisted so
    *  paired clients converge; clients still win during the optimistic echo window. */
   viewMode?: 'terminal' | 'chat'
+  /** Host-owned PTY lifecycle for this leaf, derived from the pty record's
+   *  `connected`/`lastExitCode`. `live` = connected; `exited` = a genuine
+   *  process death (exit code recorded); `disconnected` = gone without a clean
+   *  exit. Optional + additive: old clients/hosts ignore it (skew both ways). */
+  lifecycle?: 'live' | 'disconnected' | 'exited'
   isActive: boolean
 }
 

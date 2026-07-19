@@ -22449,6 +22449,18 @@ export class OrcaRuntimeService {
         : livePty
           ? this.issuePtyHandle(livePty)
           : null
+      // Why: host owns terminal lifecycle. A live handle means a connected PTY;
+      // otherwise derive from the last-known pty record so clients can tell a
+      // genuine exit (`exited`) from a transport-level gone (`disconnected`)
+      // instead of inferring death from a bare stream end. Absent when no pty
+      // record exists yet (never-mounted tab) — old clients ignore the field.
+      const lifecycle: 'live' | 'disconnected' | 'exited' | undefined = terminalHandle
+        ? 'live'
+        : pty
+          ? pty.lastExitCode !== null
+            ? 'exited'
+            : 'disconnected'
+          : undefined
       tabs.push({
         type: 'terminal',
         id: tab.id,
@@ -22464,6 +22476,7 @@ export class OrcaRuntimeService {
         ...(tab.color != null ? { color: tab.color } : {}),
         ...(tab.isPinned ? { isPinned: true } : {}),
         ...(tab.viewMode ? { viewMode: tab.viewMode } : {}),
+        ...(lifecycle ? { lifecycle } : {}),
         isActive: tab.isActive,
         ...(terminalHandle
           ? { status: 'ready' as const, terminal: terminalHandle }
