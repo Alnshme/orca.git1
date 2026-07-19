@@ -6,6 +6,7 @@ import { electronAPI } from '@electron-toolkit/preload'
 import { preloadE2EConfig } from './e2e-config'
 import { glApi } from './gitlab'
 import type { AppIdentity } from '../shared/app-identity'
+import type { GitHubRepositoryCatalogItem } from '../shared/github-repository-catalog'
 import type { CliInstallStatus } from '../shared/cli-install-types'
 import type { AgentHookInstallStatus } from '../shared/agent-hook-types'
 import type { TerminalPaneSplitSource } from '../shared/feature-education-telemetry'
@@ -1220,6 +1221,8 @@ const api = {
 
   gh: {
     viewer: (): Promise<unknown> => ipcRenderer.invoke('gh:viewer'),
+    listRepositories: (): Promise<GitHubRepositoryCatalogItem[]> =>
+      ipcRenderer.invoke('gh:listRepositories'),
 
     repoSlug: (args: { repoPath: string; repoId?: string }): Promise<unknown> =>
       ipcRenderer.invoke('gh:repoSlug', args),
