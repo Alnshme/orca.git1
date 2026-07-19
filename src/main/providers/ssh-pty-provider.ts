@@ -27,6 +27,15 @@ export function isSshPtyIdentityMismatchError(err: unknown): boolean {
   return message.includes(SSH_PTY_IDENTITY_MISMATCH_ERROR) || /identity mismatch/i.test(message)
 }
 
+// Why: the relay dispatcher rejects unknown methods with JSON-RPC code -32601;
+// the mux preserves the code and prefixes "Method not found". Detect either so
+// an old relay's missing method degrades gracefully instead of throwing.
+function isMethodNotFoundError(err: unknown): boolean {
+  const code = (err as { code?: number } | null)?.code
+  const message = err instanceof Error ? err.message : String(err)
+  return code === -32601 || /method not found/i.test(message)
+}
+
 /**
  * Remote PTY provider that proxies all operations through the relay
  * via the JSON-RPC multiplexer. Implements the same IPtyProvider interface
@@ -42,6 +51,9 @@ export class SshPtyProvider implements IPtyProvider {
   // multiplexer. Without this, notification callbacks keep firing after
   // the provider is torn down on disconnect, routing events to stale state.
   private unsubscribeNotifications: (() => void) | null = null
+  // Why: latch once an old relay 404s pty.confirmForegroundProcess so later
+  // confirmations skip the failing round-trip and read foreground directly.
+  private confirmForegroundUnsupported = false
 
   constructor(
     connectionId: string,
@@ -273,6 +285,27 @@ export class SshPtyProvider implements IPtyProvider {
   async getForegroundProcess(id: string): Promise<string | null> {
     const result = await this.mux.request('pty.getForegroundProcess', { id: this.toRelayPtyId(id) })
     return result as string | null
+  }
+
+  async confirmForegroundProcess(id: string): Promise<string | null> {
+    // Why: an older deployed relay does not implement this method. Feature-detect
+    // once and degrade to today's trusting getForegroundProcess read rather than
+    // erroring — the relay is a separately-versioned deployed binary.
+    if (this.confirmForegroundUnsupported) {
+      return this.getForegroundProcess(id)
+    }
+    try {
+      const result = await this.mux.request('pty.confirmForegroundProcess', {
+        id: this.toRelayPtyId(id)
+      })
+      return result as string | null
+    } catch (err) {
+      if (isMethodNotFoundError(err)) {
+        this.confirmForegroundUnsupported = true
+        return this.getForegroundProcess(id)
+      }
+      throw err
+    }
   }
 
   async serialize(ids: string[]): Promise<string> {
