@@ -101,6 +101,48 @@ function paneWillConnectOnActivation(
   })
 }
 
+/**
+ * Whether the record's target leaf already has a CURRENTLY LIVE PTY (local or a
+ * runtime-owned remote id — `ptyIdsByTabId` holds both). This is liveness, not
+ * cold-restore capability: `terminalLayoutsByTabId` bindings and `tab.ptyId`
+ * wake hints persist across hibernation and do NOT count. Unlike
+ * `recordPaneIsOwnedByPreservedPane`, it is NOT gated on the pane being the
+ * active/connecting surface, so a background tab with a live session still
+ * suppresses a duplicate resume. A genuinely sleeping pane (its PTY torn down)
+ * returns false and still resumes.
+ */
+export function recordTargetPaneHasLivePty(
+  record: SleepingAgentSessionRecord,
+  state: AppStoreState
+): boolean {
+  const stable = parsePaneKey(record.paneKey)
+  if (stable) {
+    if (record.tabId && record.tabId !== stable.tabId) {
+      return false
+    }
+    const tabId = record.tabId ?? stable.tabId
+    const liveTabPtyIds = state.ptyIdsByTabId[tabId] ?? []
+    if (liveTabPtyIds.length === 0) {
+      return false
+    }
+    // Attribute the tab's live PTYs to the specific leaf: the leaf's layout
+    // binding must itself be live. Absent a per-leaf binding, only a single-leaf
+    // tab can safely claim the tab's live PTY as this leaf's (a split cannot).
+    const layout = state.terminalLayoutsByTabId[tabId]
+    const boundPtyId = layout?.ptyIdsByLeafId?.[stable.leafId] ?? null
+    if (boundPtyId) {
+      return liveTabPtyIds.includes(boundPtyId)
+    }
+    return !layout || (layout.root?.type === 'leaf' && layout.root.leafId === stable.leafId)
+  }
+
+  const tabId = getLegacyPaneTabId(record)
+  if (!tabId) {
+    return false
+  }
+  return (state.ptyIdsByTabId[tabId]?.length ?? 0) > 0
+}
+
 export function recordPaneIsOwnedByPreservedPane(
   record: SleepingAgentSessionRecord,
   state: AppStoreState

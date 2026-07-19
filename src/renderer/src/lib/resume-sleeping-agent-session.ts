@@ -7,7 +7,8 @@ import { AGENT_STATUS_STALE_AFTER_MS } from '../../../shared/agent-status-types'
 import {
   getProviderSessionClaimKey,
   isPassiveCompletedHibernationEvidence,
-  recordPaneIsOwnedByPreservedPane
+  recordPaneIsOwnedByPreservedPane,
+  recordTargetPaneHasLivePty
 } from './sleeping-agent-pane-ownership'
 import {
   launchSleepingAgentSession,
@@ -200,6 +201,13 @@ export function resumeSleepingAgentSessionsForWorktree(
     }
     if (newestActiveRecordByClaimKey.get(claimKey) !== record) {
       state.clearSleepingAgentSession(record.paneKey)
+      continue
+    }
+    // Why: a live PTY (local or runtime-owned) already occupies this record's
+    // target leaf — even on a background tab that `isPaneOwned` (active-surface
+    // gated) misses. Launching would double-resume the session; skip and keep
+    // the record as cold-restore evidence.
+    if (recordTargetPaneHasLivePty(record, currentState)) {
       continue
     }
     if (isPaneOwned) {
