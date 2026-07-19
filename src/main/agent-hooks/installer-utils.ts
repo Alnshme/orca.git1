@@ -353,7 +353,62 @@ function writeScriptWithAclRetry(scriptPath: string, content: string): void {
   }
 }
 
-export function writeHooksJson(configPath: string, config: HooksConfig): void {
+/** Raw settings file content, or null when absent/unreadable. Used as the
+ *  compare-and-retry baseline for read-modify-write cycles. */
+export function readRawHooksFile(configPath: string): string | null {
+  if (!existsSync(configPath)) {
+    return null
+  }
+  try {
+    return readFileSync(configPath, 'utf-8')
+  } catch {
+    return null
+  }
+}
+
+/** Read-modify-write a hooks settings file with a stale check: if another
+ *  writer (the agent CLI itself, a second Orca instance) changed the file
+ *  between our read and our replace, the attempt is discarded and re-run
+ *  against the fresh content so no concurrent keys are lost. The final
+ *  attempt drops the guard so install still converges under a pathological
+ *  writer. Returns the written config, or null when the file is unparseable. */
+export function updateHooksJsonWithRetry(
+  configPath: string,
+  mutate: (config: HooksConfig) => HooksConfig,
+  maxAttempts = 3
+): HooksConfig | null {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const baseline = readRawHooksFile(configPath)
+    let config: HooksConfig
+    if (baseline === null) {
+      config = {}
+    } else {
+      try {
+        const parsed = JSON.parse(baseline)
+        if (!isPlainObject(parsed)) {
+          return null
+        }
+        config = parsed
+      } catch {
+        return null
+      }
+    }
+    const next = mutate(config)
+    const options = attempt < maxAttempts ? { expectedDiskContent: baseline } : {}
+    if (writeHooksJson(configPath, next, options)) {
+      return next
+    }
+  }
+  return null
+}
+
+/** Returns false only when `expectedDiskContent` was provided and the on-disk
+ *  content changed since it was read (stale write aborted; nothing written). */
+export function writeHooksJson(
+  configPath: string,
+  config: HooksConfig,
+  options: { expectedDiskContent?: string | null } = {}
+): boolean {
   const dir = dirname(configPath)
   mkdirSync(dir, { recursive: true })
 
@@ -376,7 +431,7 @@ export function writeHooksJson(configPath: string, config: HooksConfig): void {
   if (existsSync(configPath)) {
     try {
       if (readFileSync(configPath, 'utf-8') === serialized) {
-        return
+        return true
       }
     } catch {
       // Fall through to the normal write path — a read error here is not
@@ -387,6 +442,15 @@ export function writeHooksJson(configPath: string, config: HooksConfig): void {
 
   try {
     writeFileSync(tmpPath, serialized, 'utf-8')
+    // Why: compare-and-retry guard for concurrent writers (the agent CLI
+    // rewrites its own settings.json). Re-read just before the replace; if
+    // the content diverged from what the caller read, abort so the caller
+    // can re-merge instead of clobbering the concurrent change.
+    if (options.expectedDiskContent !== undefined) {
+      if (readRawHooksFile(configPath) !== options.expectedDiskContent) {
+        return false
+      }
+    }
     // Why: single rolling backup — one file, no accumulation in ~/.claude.
     // Protects against a merge-logic bug producing bad JSON; the original is
     // always recoverable from <configPath>.bak until the next write.
@@ -395,7 +459,7 @@ export function writeHooksJson(configPath: string, config: HooksConfig): void {
     }
     renameSync(tmpPath, configPath)
   } finally {
-    // Clean up temp file if rename failed.
+    // Clean up temp file if rename failed (or the stale check aborted).
     if (existsSync(tmpPath)) {
       try {
         unlinkSync(tmpPath)
@@ -404,4 +468,5 @@ export function writeHooksJson(configPath: string, config: HooksConfig): void {
       }
     }
   }
+  return true
 }

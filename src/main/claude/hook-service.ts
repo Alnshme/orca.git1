@@ -3,7 +3,7 @@ import type { AgentHookInstallState, AgentHookInstallStatus } from '../../shared
 import {
   buildWindowsAgentHookCurlPostCommand,
   readHooksJson,
-  writeHooksJson,
+  updateHooksJsonWithRetry,
   writeManagedScript
 } from '../agent-hooks/installer-utils'
 import {
@@ -206,16 +206,25 @@ export class ClaudeHookService {
     }
 
     const command = getManagedCommand(scriptPath)
-    const nextConfig = applyManagedHooks(
-      config,
-      command,
-      getManagedScriptFileName(this.options.settings)
-    )
     writeManagedScript(
       scriptPath,
       getManagedScript('local', { skipWhenDevinImportsClaude: this.options.agent === 'claude' })
     )
-    writeHooksJson(configPath, nextConfig)
+    // Why: settings.json is also rewritten by the CLI itself; the retry helper
+    // re-merges on concurrent change instead of clobbering it (last-writer-wins
+    // previously lost keys written between our read and our replace).
+    const updated = updateHooksJsonWithRetry(configPath, (current) =>
+      applyManagedHooks(current, command, getManagedScriptFileName(this.options.settings))
+    )
+    if (!updated) {
+      return {
+        agent: this.options.agent,
+        state: 'error',
+        configPath,
+        managedHooksPresent: false,
+        detail: `Could not parse ${this.options.displayName} settings.json`
+      }
+    }
     return this.getStatus()
   }
 
@@ -299,13 +308,14 @@ export class ClaudeHookService {
         detail: `Could not parse ${this.options.displayName} settings.json`
       }
     }
-    const { config: nextConfig, changed } = removeManagedHooks(
-      config,
-      getManagedScriptFileName(this.options.settings)
+    // Why: same stale-check as install() — a concurrent CLI settings write
+    // between our read and replace must be re-merged, not overwritten.
+    // writeHooksJson already skips identical content, covering the old
+    // `changed === false` no-write path.
+    updateHooksJsonWithRetry(
+      configPath,
+      (current) => removeManagedHooks(current, getManagedScriptFileName(this.options.settings)).config
     )
-    if (changed) {
-      writeHooksJson(configPath, nextConfig)
-    }
     return this.getStatus()
   }
 }
