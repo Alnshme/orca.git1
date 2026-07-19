@@ -199,6 +199,10 @@ function startParkedTabWatchers(
         // Why: this autonomous PTY exit still needs the parked pinned-tab
         // confirmation flow, but it must not become user reopen history.
         captureRecentlyClosed: false,
+        // Why: same lifecycle echo as the mounted pty-exit handlers — tag the
+        // wire so the host can refuse it while its PTY is live, without
+        // `reason: 'pty-exit'` skipping the pinned confirmation above.
+        hostCloseReason: 'pty-exit',
         onClosed: () => {
           discardPreHandlerPtyState(ptyId)
           const entry = parkedWatchersByTabId.get(tab.id)

@@ -51,6 +51,10 @@ export function closeTerminalTab(
     force?: boolean
     rejectPinned?: boolean
     reason?: TerminalTabCloseReason
+    /** Close reason sent to the host only. Unlike `reason`, it does not skip
+     *  local guards (pinned confirmation keys off `reason === 'pty-exit'`),
+     *  so lifecycle echoes that still need those guards can tag the wire. */
+    hostCloseReason?: TerminalTabCloseReason
     captureRecentlyClosed?: boolean
     localPtyTeardownOwnedExternally?: boolean
     precomputedRetirementPlan?: TerminalTabRetirementPlan
@@ -126,6 +130,7 @@ export function closeTerminalTab(
         ? { precomputedRetirementPlan: options.precomputedRetirementPlan }
         : {})
     })
+    const wireReason = options?.reason ?? options?.hostCloseReason
     void closeWebRuntimeSessionTab({
       worktreeId: owningWorktreeId,
       tabId: hostBackedTabId,
@@ -133,7 +138,7 @@ export function closeTerminalTab(
       // Why: carry the close reason so the host can refuse a lifecycle echo
       // ('pty-exit'/'cleanup') whose PTY it still sees alive. The echo itself
       // must still be sent for every reason (see the comment above).
-      ...(options?.reason ? { reason: options.reason } : {})
+      ...(wireReason ? { reason: wireReason } : {})
     })
     options?.onClosed?.()
     return
