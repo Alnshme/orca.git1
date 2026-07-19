@@ -4,6 +4,7 @@
 import type { StateCreator } from 'zustand'
 import type { AppState } from '../types'
 import type {
+  JiraAuthType,
   JiraConnectionStatus,
   JiraIssue,
   JiraIssueFilter,
@@ -55,7 +56,9 @@ function evictStaleEntries<T>(
 
 function looksLikeAuthError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error)
-  return /authenticat|unauthorized|forbidden|401|403/i.test(msg)
+  // Why: Jira 403 commonly means endpoint/project access is denied while the
+  // saved token is still valid; do not flip Settings back to disconnected.
+  return /authenticat|unauthorized|401/i.test(msg)
 }
 
 type InflightJiraReadRequest<T> = {
@@ -161,6 +164,7 @@ export type JiraSlice = {
     siteUrl: string
     email: string
     apiToken: string
+    authType?: JiraAuthType
   }) => Promise<{ ok: true; viewer: JiraViewer } | { ok: false; error: string }>
   testJiraConnection: (
     siteId?: string | null
@@ -494,7 +498,14 @@ export const createJiraSlice: StateCreator<AppState, [], [], JiraSlice> = (set, 
         ) {
           set({ jiraStatus: { connected: false, viewer: null } })
         }
-        return []
+        // Credential/auth failures are surfaced through connection state, so they
+        // keep the empty-list contract. Other failures (forbidden, bad JQL,
+        // network, 5xx) reject so the Tasks panel can show a real error instead
+        // of a misleading "No issues found".
+        if (isIntegrationCredentialDecryptionError(error) || looksLikeAuthError(error)) {
+          return []
+        }
+        throw error
       })
       .finally(() => {
         if (inflightSearchRequests.get(cacheKey) === entry) {
@@ -581,7 +592,14 @@ export const createJiraSlice: StateCreator<AppState, [], [], JiraSlice> = (set, 
         ) {
           set({ jiraStatus: { connected: false, viewer: null } })
         }
-        return []
+        // Credential/auth failures are surfaced through connection state, so they
+        // keep the empty-list contract. Other failures (forbidden, bad JQL,
+        // network, 5xx) reject so the Tasks panel can show a real error instead
+        // of a misleading "No issues found".
+        if (isIntegrationCredentialDecryptionError(error) || looksLikeAuthError(error)) {
+          return []
+        }
+        throw error
       })
       .finally(() => {
         if (inflightListRequests.get(cacheKey) === entry) {

@@ -9,6 +9,9 @@ import {
 } from './rich-markdown-range-bounds'
 import type { RichMarkdownReviewNotePosition } from './rich-markdown-review-note-layout'
 import { findRichMarkdownSelectedTextRanges } from './rich-markdown-review-text-ranges'
+import { getRichMarkdownSelectionVisibleText } from './rich-markdown-visible-text-map'
+import { countRichMarkdownReviewMarkdownLines } from './rich-markdown-review-line-count'
+export { countRichMarkdownReviewMarkdownLines } from './rich-markdown-review-line-count'
 
 const RICH_MARKDOWN_ANNOTATION_BUTTON_SIZE_PX = 24
 const RICH_MARKDOWN_ANNOTATION_EDGE_PADDING_PX = 8
@@ -42,13 +45,6 @@ export type RichMarkdownAnnotationTarget = RichMarkdownComposerState & {
   buttonLeft: number
 }
 
-function countMarkdownLines(value: string): number {
-  if (value.length === 0) {
-    return 1
-  }
-  return value.split(/\r\n|\r|\n/).length
-}
-
 function serializeRichMarkdownJson(editor: Editor, content: JSONContent[]): string {
   return (editor.markdown?.serialize({ type: 'doc', content }) ?? '').trimEnd()
 }
@@ -66,12 +62,12 @@ export function buildRichMarkdownCommentBlocks(editor: Editor): RichMarkdownComm
       return
     }
     const nodeMarkdown = serializeRichMarkdownJson(editor, [nodeJson])
-    const nodeLineCount = countMarkdownLines(nodeMarkdown)
+    const nodeLineCount = countRichMarkdownReviewMarkdownLines(nodeMarkdown)
     if (previousNodeJson) {
       const pairMarkdown = serializeRichMarkdownJson(editor, [previousNodeJson, nodeJson])
       const separatorLineCount = Math.max(
         0,
-        countMarkdownLines(pairMarkdown) - previousNodeLineCount - nodeLineCount
+        countRichMarkdownReviewMarkdownLines(pairMarkdown) - previousNodeLineCount - nodeLineCount
       )
       nextLine += separatorLineCount
     }
@@ -279,7 +275,7 @@ export function getRichMarkdownAnnotationTarget(
   if (!rect) {
     return null
   }
-  const selectedText = window.getSelection()?.toString().trim() ?? ''
+  const selectedText = getRichMarkdownSelectionVisibleText(editor.state)
   if (!selectedText) {
     return null
   }

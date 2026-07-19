@@ -1,6 +1,6 @@
 /* eslint-disable max-lines -- Why: remove/list/sparse cleanup tests share one git runner
    mock harness, and splitting them would duplicate setup without a clearer boundary. */
-import type * as FsPromises from 'fs/promises'
+import type * as FsPromises from 'node:fs/promises'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
@@ -24,7 +24,8 @@ vi.mock('./runner', () => ({
 }))
 
 vi.mock('./status', () => ({
-  resolveGitDir: resolveGitDirMock
+  resolveGitDir: resolveGitDirMock,
+  runWithGitReadCacheInvalidation: <T>(run: () => Promise<T>) => run()
 }))
 
 vi.mock('fs/promises', async () => {
@@ -32,13 +33,20 @@ vi.mock('fs/promises', async () => {
   return { ...actual, stat: statMock }
 })
 
+import { clearGitCapabilityStateForTests } from './git-capability-state'
+
 import {
   addSparseWorktree,
   assertWorktreeCleanForRemoval,
   forceDeleteLocalBranch,
   listWorktrees,
-  removeWorktree
+  removeWorktree,
+  WORKTREE_REMOVAL_PREFLIGHT_TIMEOUT_MS
 } from './worktree'
+
+beforeEach(() => {
+  clearGitCapabilityStateForTests()
+})
 
 type MockResult = {
   error?: Error
@@ -247,7 +255,7 @@ branch refs/heads/main
     ])
   })
 
-  it('passes --force before the worktree path when forced removal is requested', async () => {
+  it('passes one --force before the worktree path for dirty-file removal', async () => {
     mockGitCommands({
       'git worktree list --porcelain': {
         stdout: `worktree /repo
@@ -270,6 +278,163 @@ branch refs/heads/main
     await removeWorktree('/repo', '/repo-feature', true)
 
     expect(getGitCalls()).toContain('git worktree remove --force /repo-feature')
+  })
+
+  it('force-retries removal when git refuses a clean worktree containing an initialised submodule', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+`
+      },
+      'git worktree list --porcelain#2': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+`
+      },
+      'git worktree remove /repo-feature': {
+        error: new Error('git worktree remove failed'),
+        stderr: 'fatal: working trees containing submodules cannot be moved or removed'
+      },
+      'git status --porcelain --untracked-files=all': { stdout: '' }
+    })
+
+    await removeWorktree('/repo', '/repo-feature')
+
+    const calls = getGitCalls()
+    expectGitCallOrder(
+      calls,
+      'git worktree remove /repo-feature',
+      'git status --porcelain --untracked-files=all'
+    )
+    expectGitCallOrder(
+      calls,
+      'git status --porcelain --untracked-files=all',
+      'git worktree remove --force /repo-feature'
+    )
+    expect(calls).toContain('git branch -d -- feature/test')
+  })
+
+  it('surfaces uncommitted changes instead of force-removing a dirty submodule worktree', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+`
+      },
+      'git worktree remove /repo-feature': {
+        error: new Error('git worktree remove failed'),
+        stderr: 'fatal: working trees containing submodules cannot be moved or removed'
+      },
+      'git status --porcelain --untracked-files=all': { stdout: ' M sub\n' }
+    })
+
+    await expect(removeWorktree('/repo', '/repo-feature')).rejects.toThrow(
+      'Worktree has uncommitted or untracked changes.'
+    )
+    expect(getGitCalls()).not.toContain('git worktree remove --force /repo-feature')
+  })
+
+  it('does not force-retry when the caller already forced removal', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+`
+      },
+      'git worktree remove --force /repo-feature': {
+        error: new Error('git worktree remove failed'),
+        stderr: 'fatal: working trees containing submodules cannot be moved or removed'
+      }
+    })
+
+    await expect(removeWorktree('/repo', '/repo-feature', true)).rejects.toThrow()
+    expect(
+      getGitCalls().filter((call) => call === 'git worktree remove --force /repo-feature')
+    ).toHaveLength(1)
+  })
+
+  it('does not force-retry unrelated non-force remove failures', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+`
+      },
+      'git worktree remove /repo-feature': {
+        error: new Error('git worktree remove failed'),
+        stderr: 'fatal: contains modified or untracked files, use --force to delete it'
+      }
+    })
+
+    await expect(removeWorktree('/repo', '/repo-feature')).rejects.toThrow(
+      'git worktree remove failed'
+    )
+    expect(getGitCalls()).not.toContain('git worktree remove --force /repo-feature')
+    expect(getGitCalls()).not.toContain('git status --porcelain --untracked-files=all')
+  })
+
+  it('rejects a locked worktree with stable app-owned copy before invoking remove', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+locked active agent session
+`
+      }
+    })
+
+    await expect(removeWorktree('/repo', '/repo-feature', true)).rejects.toThrow(
+      'Worktree is locked by Git. Lock reason: active agent session.'
+    )
+    expect(getGitCalls()).not.toContain('git worktree remove /repo-feature')
+  })
+
+  it('does not treat dirty-file force as permission to override a lock', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+locked active agent session
+`
+      }
+    })
+
+    await expect(removeWorktree('/repo', '/repo-feature', true)).rejects.toThrow(
+      'Worktree is locked by Git. Lock reason: active agent session.'
+    )
+    expect(getGitCalls()).not.toContain('git worktree remove --force /repo-feature')
   })
 
   it('matches Windows worktree paths before deleting the branch', async () => {
@@ -396,6 +561,90 @@ branch refs/heads/main
     expect(calls).toContain('git merge-tree --write-tree base123 refs/heads/feature/test')
     expect(calls).toContain('git update-ref -d refs/heads/feature/test def456')
     expect(calls).toContain('git config --remove-section branch.feature/test')
+  })
+
+  it('deletes a squash-merged branch with branch-only merge commits via expected head', async () => {
+    mockGitCommands({
+      'git worktree list --porcelain -z': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD def456
+branch refs/heads/feature/test
+`
+      },
+      'git worktree list --porcelain -z#2': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+`
+      },
+      'git worktree list --porcelain': {
+        stdout: `worktree /repo
+HEAD abc123
+branch refs/heads/main
+`
+      },
+      'git branch -d -- feature/test': {
+        error: new Error('branch delete failed'),
+        stderr: 'error: the branch feature/test is not fully merged'
+      },
+      'git config --get branch.feature/test.base': {
+        stdout: 'refs/remotes/origin/main\n'
+      },
+      'git rev-parse --verify --quiet refs/remotes/origin/main^{commit}': {
+        stdout: 'target123\n'
+      },
+      'git merge-tree --write-tree target123 refs/heads/feature/test': {
+        stdout: 'merged-tree\n'
+      },
+      'git rev-parse --verify --quiet target123^{tree}': {
+        stdout: 'target-tree\n'
+      },
+      'git rev-list --right-only --merges --count target123...refs/heads/feature/test': {
+        stdout: '1\n'
+      },
+      'git merge-base target123 refs/heads/feature/test': {
+        stdout: 'base123\n'
+      },
+      'git diff base123 refs/heads/feature/test': {
+        stdout: 'branch net diff\n'
+      },
+      'git patch-id --stable#1': {
+        stdout: 'patch123 0000000000000000000000000000000000000000\n'
+      },
+      'git rev-list --ancestry-path --max-count=201 base123..target123': {
+        stdout: 'squash123\n'
+      },
+      'git show --format= squash123': {
+        stdout: 'squash diff\n'
+      },
+      'git patch-id --stable#2': {
+        stdout: 'patch123 squash123\n'
+      },
+      'git merge-tree --write-tree squash123 refs/heads/feature/test': {
+        stdout: 'squash-tree\n'
+      },
+      'git rev-parse --verify --quiet squash123^{tree}': {
+        stdout: 'squash-tree\n'
+      }
+    })
+
+    await expect(removeWorktree('/repo', '/repo-feature')).resolves.toEqual({})
+
+    const calls = getGitCalls()
+    expect(calls).toContain('git update-ref -d refs/heads/feature/test def456')
+    expect(calls).toContain('git config --remove-section branch.feature/test')
+    expect(gitExecFileAsyncMock.mock.calls).toContainEqual([
+      ['patch-id', '--stable'],
+      { cwd: '/repo', stdin: 'branch net diff\n' }
+    ])
+    expect(gitExecFileAsyncMock.mock.calls).toContainEqual([
+      ['patch-id', '--stable'],
+      { cwd: '/repo', stdin: 'squash diff\n' }
+    ])
   })
 
   it('refreshes the saved remote base before deleting a safe-delete-rejected branch', async () => {
@@ -615,7 +864,7 @@ describe('assertWorktreeCleanForRemoval', () => {
 
     expect(gitExecFileAsyncMock).toHaveBeenCalledWith(
       ['status', '--porcelain', '--untracked-files=all'],
-      { cwd: '/repo-feature' }
+      { cwd: '/repo-feature', timeout: WORKTREE_REMOVAL_PREFLIGHT_TIMEOUT_MS }
     )
   })
 
@@ -626,6 +875,47 @@ describe('assertWorktreeCleanForRemoval', () => {
       message: 'Worktree has uncommitted or untracked changes.',
       stdout: '?? scratch.txt\n'
     })
+  })
+
+  it('ignores configured linked paths without mutating them before preflight', async () => {
+    gitExecFileAsyncMock.mockResolvedValueOnce({ stdout: '?? node_modules\0', stderr: '' })
+
+    await expect(
+      assertWorktreeCleanForRemoval('/repo-feature', false, {
+        ignoredUntrackedPaths: ['node_modules']
+      })
+    ).resolves.toBeUndefined()
+
+    expect(gitExecFileAsyncMock).toHaveBeenCalledWith(
+      ['status', '--porcelain', '-z', '--untracked-files=all'],
+      { cwd: '/repo-feature', timeout: WORKTREE_REMOVAL_PREFLIGHT_TIMEOUT_MS }
+    )
+  })
+
+  it('allows a shorter caller deadline for destructive preflight', async () => {
+    gitExecFileAsyncMock.mockRejectedValueOnce(new Error('git timed out.'))
+
+    await expect(
+      assertWorktreeCleanForRemoval('/repo-feature', false, { timeout: 25 })
+    ).rejects.toThrow('git timed out.')
+
+    expect(gitExecFileAsyncMock).toHaveBeenCalledWith(
+      ['status', '--porcelain', '--untracked-files=all'],
+      { cwd: '/repo-feature', timeout: 25 }
+    )
+  })
+
+  it('still rejects real changes when configured linked paths are ignored', async () => {
+    gitExecFileAsyncMock.mockResolvedValueOnce({
+      stdout: '?? node_modules\0 M src/index.ts\0',
+      stderr: ''
+    })
+
+    await expect(
+      assertWorktreeCleanForRemoval('/repo-feature', false, {
+        ignoredUntrackedPaths: ['node_modules']
+      })
+    ).rejects.toMatchObject({ message: 'Worktree has uncommitted or untracked changes.' })
   })
 
   it('rethrows preflight subprocess failures as-is', async () => {
@@ -893,6 +1183,14 @@ describe('listWorktrees', () => {
           'worktree /repo-feature\nHEAD def456\nbranch refs/heads/feature/test\n'
       }
     })
+    // Why: the fallback probes each linked worktree path for existence; keep
+    // the paths "present" so this test stays about parser selection.
+    statMock.mockImplementation(async (targetPath: string) => {
+      if (String(targetPath).endsWith('sparse-checkout')) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      }
+      return {}
+    })
 
     await expect(listWorktrees('/repo')).resolves.toEqual([
       {
@@ -914,6 +1212,36 @@ describe('listWorktrees', () => {
       'git worktree list --porcelain -z',
       'git worktree list --porcelain'
     ])
+  })
+
+  it('annotates missing linked worktrees as prunable via the line-block fallback', async () => {
+    // Why: Git <2.36 lacks the `prunable` porcelain field (issue #8389), so
+    // the fallback must probe each linked worktree path instead of treating a
+    // stale registration as a live workspace.
+    mockGitCommands({
+      'git worktree list --porcelain -z': {
+        error: Object.assign(new Error("unknown switch `z'"), {
+          stderr: "error: unknown switch `z'"
+        })
+      },
+      'git worktree list --porcelain': {
+        stdout:
+          'worktree /repo\nHEAD abc123\nbranch refs/heads/main\n\n' +
+          'worktree /repo-feature\nHEAD def456\nbranch refs/heads/feature/test\n\n' +
+          'worktree /repo-locked\nHEAD aaa789\nbranch refs/heads/agent\nlocked agent session\n'
+      }
+    })
+    // statMock default (beforeEach): every path is missing (ENOENT).
+
+    const worktrees = await listWorktrees('/repo')
+
+    expect(worktrees.find((worktree) => worktree.path === '/repo-feature')).toMatchObject({
+      prunable: true
+    })
+    // Locked registrations are shielded, mirroring git's own prunable rules;
+    // the main worktree is covered by the repo-level missing-path handling.
+    expect(worktrees.find((worktree) => worktree.path === '/repo-locked')?.prunable).toBeUndefined()
+    expect(worktrees.find((worktree) => worktree.path === '/repo')?.prunable).toBeUndefined()
   })
 })
 

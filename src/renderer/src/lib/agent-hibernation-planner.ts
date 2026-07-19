@@ -1,10 +1,12 @@
 import type { AgentStatusEntry } from '../../../shared/agent-status-types'
 import {
+  agentProviderSessionsEqual,
   getAgentResumeArgv,
   isResumableTuiAgent,
   type SleepingAgentSessionRecord
 } from '../../../shared/agent-session-resume'
 import { parsePaneKey } from '../../../shared/stable-pane-id'
+import { lastInputBlocksHibernation } from './agent-hibernation-input-guard'
 import type { GlobalSettings, TerminalLayoutSnapshot, TerminalTab } from '../../../shared/types'
 import { parseRemoteRuntimePtyId } from '@/runtime/runtime-terminal-stream'
 
@@ -15,7 +17,7 @@ export const MAX_AGENT_HIBERNATION_IDLE_MS = 24 * 60 * 60 * 1000
 export type AgentHibernationPlannerSnapshot = {
   settings: Pick<GlobalSettings, 'experimentalAgentHibernation' | 'agentHibernationIdleMs'> | null
   activeWorktreeId: string | null
-  foregroundWorktreeIds: string[]
+  foregroundTerminalTabIds: string[]
   tabsByWorktree: Record<string, TerminalTab[]>
   terminalLayoutsByTabId: Record<string, TerminalLayoutSnapshot | undefined>
   ptyIdsByTabId: Record<string, string[] | undefined>
@@ -25,30 +27,32 @@ export type AgentHibernationPlannerSnapshot = {
   agentStatusByPaneKey: Record<string, AgentStatusEntry | undefined>
   sleepingAgentSessionsByPaneKey: Record<string, SleepingAgentSessionRecord | undefined>
   lastTerminalInputAtByPaneKey: Record<string, number | undefined>
+  foregroundTerminalLastSeenAtByTabId: Record<string, number | undefined>
   now: number
 }
 
 export type AgentHibernationCandidate = {
+  id: string
   worktreeId: string
+  paneKey: string
+  tabId: string
+  leafId: string
   paneKeys: string[]
+  targetPtyIds: string[]
   expectedRuntimePtyIds: string[]
   signature: string
 }
 
-export type AgentHibernationConfirmationState = Record<string, string>
-
-export type AgentHibernationPlan = {
-  candidates: AgentHibernationCandidate[]
-  confirmationState: AgentHibernationConfirmationState
-}
-
 type EligiblePane = {
   paneKey: string
+  tabId: string
+  leafId: string
   ptyId: string
   runtimePtyId: string
   providerSessionId: string
   state: AgentStatusEntry['state']
   updatedAt: number
+  effectiveIdleStart: number
   inputAt: number
 }
 
@@ -90,12 +94,13 @@ function getLivePtyIdsForTab(
 function getPaneLivePtyId(
   entry: AgentStatusEntry,
   layout: TerminalLayoutSnapshot | undefined
-): string | null {
+): { leafId: string; ptyId: string } | null {
   const parsed = parsePaneKey(entry.paneKey)
-  if (!parsed || parsed.tabId !== entry.tabId) {
+  if (!parsed || (entry.tabId && parsed.tabId !== entry.tabId)) {
     return null
   }
-  return layout?.ptyIdsByLeafId?.[parsed.leafId] ?? null
+  const ptyId = layout?.ptyIdsByLeafId?.[parsed.leafId]
+  return ptyId ? { leafId: parsed.leafId, ptyId } : null
 }
 
 function getEntryTabId(entry: AgentStatusEntry): string | null {
@@ -112,6 +117,8 @@ function getEligiblePane(args: {
   livePtyIds: Set<string>
   sleepingAgentSessionsByPaneKey: AgentHibernationPlannerSnapshot['sleepingAgentSessionsByPaneKey']
   lastTerminalInputAtByPaneKey: AgentHibernationPlannerSnapshot['lastTerminalInputAtByPaneKey']
+  foregroundTerminalLastSeenAtByTabId: AgentHibernationPlannerSnapshot['foregroundTerminalLastSeenAtByTabId']
+  mobileLockedPtyIds: Set<string>
   now: number
   idleMs: number
 }): EligiblePane | null {
@@ -121,9 +128,26 @@ function getEligiblePane(args: {
     layout,
     livePtyIds,
     sleepingAgentSessionsByPaneKey,
-    lastTerminalInputAtByPaneKey
+    lastTerminalInputAtByPaneKey,
+    foregroundTerminalLastSeenAtByTabId,
+    mobileLockedPtyIds
   } = args
-  if (entry.state !== 'done' || sleepingAgentSessionsByPaneKey[entry.paneKey]) {
+  const sleepingRecord = sleepingAgentSessionsByPaneKey[entry.paneKey]
+  // Why: Pi's done hook ends a turn, not its TUI. Its live recovery checkpoint
+  // must not make the still-running pane look already hibernated.
+  const hasOnlyLivePiRecoveryIdentity = Boolean(
+    entry.agentType === 'pi' &&
+    entry.providerSession &&
+    sleepingRecord?.agent === 'pi' &&
+    sleepingRecord.origin === 'live' &&
+    sleepingRecord.worktreeId === tab.worktreeId &&
+    agentProviderSessionsEqual('pi', entry.providerSession, sleepingRecord.providerSession)
+  )
+  if (
+    entry.state !== 'done' ||
+    entry.interrupted === true ||
+    (sleepingRecord && !hasOnlyLivePiRecoveryIdentity)
+  ) {
     return null
   }
   if (
@@ -138,28 +162,48 @@ function getEligiblePane(args: {
   if (!getAgentResumeArgv(entry.agentType, entry.providerSession)) {
     return null
   }
-  if (args.now - entry.updatedAt < args.idleMs) {
+  // Why: returning to the containing terminal tab should restart sleep even
+  // without pane input; sibling tabs in the worktree should keep their age.
+  const foregroundLastSeenAt = foregroundTerminalLastSeenAtByTabId[tab.id]
+  const effectiveIdleStart = Math.max(
+    entry.updatedAt,
+    typeof foregroundLastSeenAt === 'number' && Number.isFinite(foregroundLastSeenAt)
+      ? foregroundLastSeenAt
+      : 0
+  )
+  if (args.now - effectiveIdleStart < args.idleMs) {
     return null
   }
   const inputAt = lastTerminalInputAtByPaneKey[entry.paneKey]
-  if (typeof inputAt === 'number' && Number.isFinite(inputAt) && inputAt > entry.updatedAt) {
+  // Why: killing the PTY discards the TUI composer's draft and any queued
+  // messages. The old input-after-done compare missed drafts typed while the
+  // agent was still working — the class that lost a user's draft in prod.
+  if (
+    typeof inputAt === 'number' &&
+    Number.isFinite(inputAt) &&
+    lastInputBlocksHibernation(entry, inputAt)
+  ) {
     return null
   }
-  const ptyId = getPaneLivePtyId(entry, layout)
-  if (!ptyId) {
+  const livePane = getPaneLivePtyId(entry, layout)
+  if (!livePane) {
     return null
   }
+  const { leafId, ptyId } = livePane
   const runtimePtyId = toRuntimePtyId(ptyId)
-  if (!livePtyIds.has(runtimePtyId)) {
+  if (!livePtyIds.has(runtimePtyId) || mobileLockedPtyIds.has(runtimePtyId)) {
     return null
   }
   return {
     paneKey: entry.paneKey,
+    tabId: tab.id,
+    leafId,
     ptyId,
     runtimePtyId,
     providerSessionId: entry.providerSession.id,
     state: entry.state,
     updatedAt: entry.updatedAt,
+    effectiveIdleStart,
     inputAt: typeof inputAt === 'number' && Number.isFinite(inputAt) ? inputAt : 0
   }
 }
@@ -170,9 +214,13 @@ function signatureFor(worktreeId: string, panes: EligiblePane[]): string {
     .sort((a, b) => a.paneKey.localeCompare(b.paneKey))
     .map(
       (pane) =>
-        `${pane.paneKey}:${pane.ptyId}:${pane.runtimePtyId}:${pane.providerSessionId}:${pane.state}:${pane.updatedAt}:${pane.inputAt}`
+        `${pane.paneKey}:${pane.ptyId}:${pane.runtimePtyId}:${pane.providerSessionId}:${pane.state}:${pane.updatedAt}:${pane.effectiveIdleStart}:${pane.inputAt}`
     )
   return `${worktreeId}|${parts.join('|')}`
+}
+
+function candidateIdFor(worktreeId: string, paneKey: string): string {
+  return `${worktreeId}|${paneKey}`
 }
 
 function getAgentEntriesByTabId(
@@ -205,19 +253,14 @@ export function planAgentHibernationCandidates(
   }
   const idleMs = getEffectiveAgentHibernationIdleMs(snapshot.settings.agentHibernationIdleMs)
   const mobileLockedPtyIds = new Set(snapshot.mobileLockedPtyIds.map(toRuntimePtyId))
-  const foregroundWorktreeIds = new Set(snapshot.foregroundWorktreeIds)
+  const foregroundTerminalTabIds = new Set(snapshot.foregroundTerminalTabIds)
   const runtimeLivenessRequiredWorktreeIds = new Set(
     snapshot.runtimeLivenessRequiredWorktreeIds ?? []
   )
   const agentEntriesByTabId = getAgentEntriesByTabId(snapshot.agentStatusByPaneKey)
   const candidates: AgentHibernationCandidate[] = []
   for (const [worktreeId, tabs] of Object.entries(snapshot.tabsByWorktree)) {
-    if (
-      !worktreeId ||
-      worktreeId === snapshot.activeWorktreeId ||
-      foregroundWorktreeIds.has(worktreeId) ||
-      tabs.length === 0
-    ) {
+    if (!worktreeId || worktreeId === snapshot.activeWorktreeId || tabs.length === 0) {
       continue
     }
     if (
@@ -229,22 +272,16 @@ export function planAgentHibernationCandidates(
     ) {
       continue
     }
-    const livePtyIds = new Set<string>()
-    const eligibleByPtyId = new Map<string, EligiblePane>()
-    let rejected = false
     for (const tab of tabs) {
+      if (foregroundTerminalTabIds.has(tab.id)) {
+        continue
+      }
       const tabLivePtyIds = getLivePtyIdsForTab(
         tab,
         snapshot.ptyIdsByTabId,
         snapshot.runtimeLivePtyIdsByWorktreeId,
         runtimeLivenessRequiredWorktreeIds.has(worktreeId)
       )
-      for (const ptyId of tabLivePtyIds) {
-        livePtyIds.add(ptyId)
-      }
-      if (tabLivePtyIds.some((ptyId) => mobileLockedPtyIds.has(ptyId))) {
-        rejected = true
-      }
       if (tabLivePtyIds.length === 0) {
         continue
       }
@@ -257,41 +294,28 @@ export function planAgentHibernationCandidates(
           livePtyIds: new Set(tabLivePtyIds),
           sleepingAgentSessionsByPaneKey: snapshot.sleepingAgentSessionsByPaneKey,
           lastTerminalInputAtByPaneKey: snapshot.lastTerminalInputAtByPaneKey,
+          foregroundTerminalLastSeenAtByTabId: snapshot.foregroundTerminalLastSeenAtByTabId,
+          mobileLockedPtyIds,
           now: snapshot.now,
           idleMs
         })
         if (eligible) {
-          eligibleByPtyId.set(eligible.runtimePtyId, eligible)
-        } else if (entry.state !== 'done' || getPaneLivePtyId(entry, layout)) {
-          rejected = true
+          candidates.push({
+            id: candidateIdFor(worktreeId, eligible.paneKey),
+            worktreeId,
+            paneKey: eligible.paneKey,
+            tabId: eligible.tabId,
+            leafId: eligible.leafId,
+            paneKeys: [eligible.paneKey],
+            targetPtyIds: [eligible.ptyId],
+            expectedRuntimePtyIds: [eligible.runtimePtyId],
+            signature: signatureFor(worktreeId, [eligible])
+          })
         }
       }
     }
-    if (rejected || livePtyIds.size === 0 || eligibleByPtyId.size !== livePtyIds.size) {
-      continue
-    }
-    const panes = [...eligibleByPtyId.values()]
-    candidates.push({
-      worktreeId,
-      paneKeys: panes.map((pane) => pane.paneKey).sort(),
-      expectedRuntimePtyIds: [...livePtyIds].sort(),
-      signature: signatureFor(worktreeId, panes)
-    })
   }
-  return candidates.sort((a, b) => a.worktreeId.localeCompare(b.worktreeId))
-}
-
-export function confirmAgentHibernationCandidates(
-  previous: AgentHibernationConfirmationState,
-  candidates: AgentHibernationCandidate[]
-): AgentHibernationPlan {
-  const confirmationState: AgentHibernationConfirmationState = {}
-  const confirmed: AgentHibernationCandidate[] = []
-  for (const candidate of candidates) {
-    confirmationState[candidate.worktreeId] = candidate.signature
-    if (previous[candidate.worktreeId] === candidate.signature) {
-      confirmed.push(candidate)
-    }
-  }
-  return { candidates: confirmed, confirmationState }
+  return candidates.sort(
+    (a, b) => a.worktreeId.localeCompare(b.worktreeId) || a.paneKey.localeCompare(b.paneKey)
+  )
 }

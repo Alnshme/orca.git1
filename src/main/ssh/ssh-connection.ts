@@ -1,17 +1,23 @@
 /* eslint-disable max-lines -- Why: SSH connection lifecycle, credential retries, reconnect policy, and transport fallback are intentionally co-located so state transitions stay auditable in one file. */
-import * as net from 'net'
+import * as net from 'node:net'
 import { Client as SshClient } from 'ssh2'
-import type { ChildProcess } from 'child_process'
+import type { ChildProcess } from 'node:child_process'
 import type { ClientChannel, ConnectConfig, SFTPWrapper } from 'ssh2'
 import type { SshTarget, SshConnectionState, SshConnectionStatus } from '../../shared/ssh-types'
 import {
+  getOrcaControlSocketPath,
   spawnSystemSsh,
   spawnSystemSshCommand,
+  downloadFileViaSystemSsh,
   uploadDirectoryViaSystemSsh,
+  uploadFileViaSystemSsh,
+  writeBufferViaSystemSsh,
   writeFileViaSystemSsh,
+  type SystemSshBuildArgsOptions,
   type SystemSshProcess
 } from './ssh-system-fallback'
 import { resolveWithSshG, type SshResolvedConfig } from './ssh-config-parser'
+import { removeControlSocketPath } from './ssh-control-socket'
 import {
   INITIAL_RETRY_ATTEMPTS,
   INITIAL_RETRY_DELAY_MS,
@@ -21,20 +27,47 @@ import {
   isAuthError,
   isAgentFallbackError,
   isSystemSshFallbackError,
+  isGssapiSystemSshFallbackCandidate,
   isPassphraseError,
   sleep,
   buildConnectConfig,
   resolveEffectiveProxy,
   spawnProxyCommand,
   wrapRemoteCommandForPosixShell,
+  createSshOperationAbortError,
   type SshExecOptions,
   type SshConnectionCallbacks
 } from './ssh-connection-utils'
 import type { RemoteHostPlatform } from './ssh-remote-platform'
+import type { FileUploadSession } from '../providers/types'
+import { isSshSessionLimitError } from './ssh-session-limit-error'
+import {
+  createLinkedSshFileTransferSignal,
+  raceSftpFileTransferWithAbort
+} from './ssh-file-transfer-abort'
 export type { SshConnectionCallbacks } from './ssh-connection-utils'
 
 type SshRemoteFileOptions = {
   hostPlatform?: RemoteHostPlatform
+}
+
+// Upper bound on waiting, after an abort, for the in-flight open callback or
+// for an aborted late-opened channel to finish closing before rejecting
+// anyway. Normal opens and closes complete in one network round-trip.
+const ABORTED_CHANNEL_CLOSE_GRACE_MS = 5_000
+
+// Why: on session-limited servers (MaxSessions), a channel open can be refused
+// transiently — e.g. our next CHANNEL_OPEN reaching sshd a few microseconds
+// before it finishes processing the previous channel's close. A refused open
+// never started the command, so retrying is always safe.
+const SESSION_LIMIT_OPEN_RETRIES = 4
+const SESSION_LIMIT_OPEN_RETRY_DELAY_MS = 150
+
+function cloneResolvedConfig(config: SshResolvedConfig | null): SshResolvedConfig | null {
+  if (!config) {
+    return null
+  }
+  return { ...config, identityFile: [...config.identityFile] }
 }
 
 export class SshConnection {
@@ -43,6 +76,9 @@ export class SshConnection {
   private systemSsh: SystemSshProcess | null = null
   private systemCommandChannels = new Set<ClientChannel>()
   private systemOperationAbortController = new AbortController()
+  private systemSshResolvedConfig: SshResolvedConfig | null = null
+  private systemSshControlMasterDisabledForSession = false
+  private systemSshGssapiOnlyForSession = false
   private useSystemSshTransport = false
   private state: SshConnectionState
   private callbacks: SshConnectionCallbacks
@@ -73,8 +109,21 @@ export class SshConnection {
   usesSystemSshTransport(): boolean {
     return this.useSystemSshTransport
   }
+  canRunConcurrentExecCommands(): boolean {
+    if (!this.useSystemSshTransport) {
+      return true
+    }
+    return (
+      getOrcaControlSocketPath(this.target, {
+        ...this.getSystemSshBuildArgsOptions()
+      }) !== null
+    )
+  }
   getTarget(): SshTarget {
     return { ...this.target }
+  }
+  getSystemSshResolvedConfig(): SshResolvedConfig | null {
+    return cloneResolvedConfig(this.systemSshResolvedConfig)
   }
 
   setCallbacks(callbacks: SshConnectionCallbacks): void {
@@ -92,6 +141,9 @@ export class SshConnection {
   }
 
   async exec(cmd: string, options?: SshExecOptions): Promise<ClientChannel> {
+    if (options?.signal?.aborted) {
+      throw createSshOperationAbortError()
+    }
     if (this.useSystemSshTransport) {
       if (this.disposed || this.state.status !== 'connected') {
         throw new Error('Not connected')
@@ -103,14 +155,20 @@ export class SshConnection {
     }
     const client = this.client
     const remoteCommand = options?.wrapCommand === false ? cmd : wrapRemoteCommandForPosixShell(cmd)
-    return this.waitForSshCallback(
-      'SSH exec channel timed out',
-      (callback) => client.exec(remoteCommand, callback),
-      (channel) => channel.close()
+    return this.openSessionChannelWithRetry(
+      () =>
+        this.waitForSshCallback(
+          'SSH exec channel timed out',
+          (callback) => client.exec(remoteCommand, callback),
+          (channel) => channel.close(),
+          options?.signal,
+          true
+        ),
+      options?.signal
     )
   }
 
-  async sftp(): Promise<SFTPWrapper> {
+  async sftp(signal?: AbortSignal): Promise<SFTPWrapper> {
     if (this.useSystemSshTransport) {
       throw new Error('SFTP is not available when using system SSH transport')
     }
@@ -118,46 +176,194 @@ export class SshConnection {
       throw new Error('Not connected')
     }
     const client = this.client
-    return this.waitForSshCallback(
-      'SSH SFTP channel timed out',
-      (callback) => client.sftp(callback),
-      (sftp) => sftp.end()
+    return this.openSessionChannelWithRetry(
+      () =>
+        this.waitForSshCallback(
+          'SSH SFTP channel timed out',
+          (callback) => client.sftp(callback),
+          (sftp) => sftp.end(),
+          signal
+        ),
+      signal
     )
+  }
+
+  private async openSessionChannelWithRetry<T>(
+    open: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < SESSION_LIMIT_OPEN_RETRIES; attempt++) {
+      if (attempt > 0) {
+        // Why: an abort must release the backoff immediately, not after it.
+        if (!signal?.aborted) {
+          await new Promise<void>((resolve) => {
+            const onDelayDone = (): void => {
+              clearTimeout(delayTimer)
+              signal?.removeEventListener('abort', onDelayDone)
+              resolve()
+            }
+            const delayTimer = setTimeout(onDelayDone, SESSION_LIMIT_OPEN_RETRY_DELAY_MS)
+            signal?.addEventListener('abort', onDelayDone, { once: true })
+          })
+        }
+        if (signal?.aborted) {
+          throw createSshOperationAbortError()
+        }
+      }
+      try {
+        return await open()
+      } catch (err) {
+        if (!isSshSessionLimitError(err)) {
+          throw err
+        }
+        lastError = err
+      }
+    }
+    throw lastError
   }
 
   private waitForSshCallback<T>(
     timeoutMessage: string,
     register: (callback: (error: Error | undefined, value: T) => void) => void,
-    cleanupLateValue?: (value: T) => void
+    cleanupLateValue?: (value: T) => void,
+    signal?: AbortSignal,
+    trackRemoteCommandTermination = false
   ): Promise<T> {
     return new Promise((resolve, reject) => {
+      type ChannelOpenTerminationError = Error & { sshChannelCloseConfirmed: boolean }
       let settled = false
+      let unconfirmedOpenError: ChannelOpenTerminationError | null = null
+      const markOpenUnconfirmed = (error: Error): Error => {
+        if (!trackRemoteCommandTermination) {
+          return error
+        }
+        unconfirmedOpenError = Object.assign(error, { sshChannelCloseConfirmed: false })
+        return unconfirmedOpenError
+      }
+      // Why: rejecting the instant the signal aborts lets the caller proceed
+      // while the in-flight channel open completes in the background and holds
+      // a server-side session slot (MaxSessions). Mark the abort and settle
+      // from the open callback, after the late resource has been closed.
+      let abortRequested = false
+      let abortDeadlineTimer: NodeJS.Timeout | undefined
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        clearTimeout(abortDeadlineTimer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = (): void => {
+        abortRequested = true
+        // Why: a hung socket may never invoke the open callback — bound the
+        // aborted caller's wait instead of pinning it for CONNECT_TIMEOUT_MS.
+        abortDeadlineTimer = setTimeout(() => {
+          settled = true
+          cleanup()
+          reject(markOpenUnconfirmed(createSshOperationAbortError()))
+        }, ABORTED_CHANNEL_CLOSE_GRACE_MS)
+      }
       const timer = setTimeout(() => {
         settled = true
-        reject(new Error(timeoutMessage))
+        cleanup()
+        reject(
+          markOpenUnconfirmed(
+            abortRequested ? createSshOperationAbortError() : new Error(timeoutMessage)
+          )
+        )
       }, CONNECT_TIMEOUT_MS)
+      const discardLateValue = (value: T, onClose?: () => void): void => {
+        const emitter = value as Partial<NodeJS.EventEmitter> & {
+          resume?: () => void
+          stderr?: Partial<NodeJS.EventEmitter> & { resume?: () => void }
+        }
+        const swallowLateError = (): void => {}
+        emitter.on?.('error', swallowLateError)
+        emitter.stderr?.on?.('error', swallowLateError)
+        if (onClose) {
+          emitter.once?.('close', onClose)
+        }
+        // Why: ssh2 can withhold CHANNEL_CLOSE while discarded exec streams
+        // remain unread, and teardown errors have no other owner.
+        emitter.resume?.()
+        emitter.stderr?.resume?.()
+        try {
+          cleanupLateValue?.(value)
+        } catch {
+          /* best effort */
+        }
+      }
+      const rejectAfterClose = (value: T): void => {
+        const abortError = markOpenUnconfirmed(createSshOperationAbortError())
+        const emitter = value as Partial<NodeJS.EventEmitter> & {
+          resume?: () => void
+          stderr?: { resume?: () => void }
+        }
+        let finished = false
+        const done = (): void => {
+          if (finished) {
+            return
+          }
+          finished = true
+          clearTimeout(closeGraceTimer)
+          emitter.removeListener?.('close', confirmAndDone)
+          reject(abortError)
+        }
+        const confirmAndDone = (): void => {
+          if (unconfirmedOpenError === abortError) {
+            unconfirmedOpenError.sshChannelCloseConfirmed = true
+          }
+          done()
+        }
+        // Why: bounded — a remote that never confirms the close must not hang
+        // the aborted operation forever.
+        const closeGraceTimer = setTimeout(done, ABORTED_CHANNEL_CLOSE_GRACE_MS)
+        if (typeof emitter.once === 'function') {
+          emitter.once('close', confirmAndDone)
+        }
+        // Why: ssh2 withholds the 'close' event until the channel's streams
+        // are drained; nobody else will ever read this discarded channel.
+        discardLateValue(value)
+        if (typeof emitter.once !== 'function') {
+          done()
+        }
+      }
       const finish = (error: Error | undefined, value?: T): void => {
         if (settled) {
           // Why: ssh2 can invoke the open callback after our timeout has
           // rejected. Close that late resource so the remote channel is not
           // left open with no owner.
           if (!error && value !== undefined) {
-            try {
-              cleanupLateValue?.(value)
-            } catch {
-              /* best effort */
-            }
+            discardLateValue(value, () => {
+              if (unconfirmedOpenError) {
+                unconfirmedOpenError.sshChannelCloseConfirmed = true
+              }
+            })
           }
           return
         }
         settled = true
-        clearTimeout(timer)
+        cleanup()
+        if (abortRequested) {
+          if (!error && value !== undefined) {
+            rejectAfterClose(value)
+          } else {
+            reject(createSshOperationAbortError())
+          }
+          return
+        }
         if (error) {
           reject(error)
           return
         }
         resolve(value as T)
       }
+      if (signal?.aborted) {
+        // No open is in flight yet, so failing fast leaks nothing.
+        cleanup()
+        reject(createSshOperationAbortError())
+        return
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
 
       try {
         // Why: higher-level channel timers start only after ssh2 invokes its
@@ -172,74 +378,195 @@ export class SshConnection {
   async uploadDirectory(
     localDir: string,
     remoteDir: string,
+    options?: SshRemoteFileOptions & { signal?: AbortSignal }
+  ): Promise<void> {
+    // Why: relay deployment timeout and connection teardown are independent;
+    // either owner must stop a transfer that can otherwise outlive its lock.
+    const linkedSignal = createLinkedSshFileTransferSignal(
+      [this.systemOperationAbortController.signal, options?.signal].filter(
+        (signal): signal is AbortSignal => signal !== undefined
+      )
+    )
+    try {
+      if (!this.useSystemSshTransport) {
+        const sftp = await this.sftp(linkedSignal.signal)
+        const swallowLateSftpError = (): void => {}
+        let sftpEndRequested = false
+        const endSftp = (): void => {
+          if (!sftpEndRequested) {
+            sftpEndRequested = true
+            sftp.end()
+          }
+        }
+        sftp.on('error', swallowLateSftpError)
+        sftp.once('close', () => sftp.removeListener('error', swallowLateSftpError))
+        try {
+          const { uploadDirectory } = await import('./ssh-relay-deploy-helpers')
+          await raceSftpFileTransferWithAbort(
+            uploadDirectory(sftp, localDir, remoteDir),
+            linkedSignal.signal,
+            (onClose) => {
+              sftp.once('close', onClose)
+              endSftp()
+            }
+          )
+        } finally {
+          endSftp()
+        }
+        return
+      }
+      await uploadDirectoryViaSystemSsh(this.target, localDir, remoteDir, {
+        signal: linkedSignal.signal,
+        hostPlatform: options?.hostPlatform,
+        ...this.getSystemSshBuildArgsOptions()
+      })
+    } finally {
+      linkedSignal.dispose()
+    }
+  }
+
+  async downloadFile(
+    remotePath: string,
+    localPath: string,
     options?: SshRemoteFileOptions
   ): Promise<void> {
     if (!this.useSystemSshTransport) {
       const sftp = await this.sftp()
       try {
-        const { uploadDirectory } = await import('./ssh-relay-deploy-helpers')
-        await uploadDirectory(sftp, localDir, remoteDir)
+        const { fastGetViaSftp } = await import('../providers/ssh-filesystem-provider-sftp')
+        await fastGetViaSftp(sftp, remotePath, localPath)
       } finally {
         sftp.end()
       }
       return
     }
-    await uploadDirectoryViaSystemSsh(this.target, localDir, remoteDir, {
+    await downloadFileViaSystemSsh(this.target, remotePath, localPath, {
       signal: this.systemOperationAbortController.signal,
-      hostPlatform: options?.hostPlatform
+      hostPlatform: options?.hostPlatform,
+      ...this.getSystemSshBuildArgsOptions()
     })
+  }
+
+  async openFileUploadSession(options?: SshRemoteFileOptions): Promise<FileUploadSession> {
+    if (!this.useSystemSshTransport) {
+      const sftp = await this.sftp()
+      const { uploadFile } = await import('./sftp-upload')
+      return {
+        uploadFile: (localPath, remotePath, uploadOptions) =>
+          uploadFile(sftp, localPath, remotePath, uploadOptions),
+        close: () => sftp.end()
+      }
+    }
+    // Why: disconnect replaces the connection controller; an existing import
+    // session must stay bound to the signal and SSH config it opened with.
+    const signal = this.systemOperationAbortController.signal
+    const buildArgsOptions = this.getSystemSshBuildArgsOptions()
+    return {
+      uploadFile: (localPath, remotePath, uploadOptions) =>
+        uploadFileViaSystemSsh(this.target, localPath, remotePath, {
+          signal,
+          hostPlatform: options?.hostPlatform,
+          exclusive: uploadOptions?.exclusive,
+          ...buildArgsOptions
+        }),
+      close: () => {}
+    }
   }
 
   async writeFile(
     remotePath: string,
     contents: string,
-    options?: SshRemoteFileOptions
+    options?: SshRemoteFileOptions & { signal?: AbortSignal }
+  ): Promise<void> {
+    // Keep package/version writes under the same dual cancellation contract as uploads.
+    const linkedSignal = createLinkedSshFileTransferSignal(
+      [this.systemOperationAbortController.signal, options?.signal].filter(
+        (signal): signal is AbortSignal => signal !== undefined
+      )
+    )
+    try {
+      if (!this.useSystemSshTransport) {
+        const sftp = await this.sftp(linkedSignal.signal)
+        const swallowLateSftpError = (): void => {}
+        let sftpEndRequested = false
+        const endSftp = (): void => {
+          if (!sftpEndRequested) {
+            sftpEndRequested = true
+            sftp.end()
+          }
+        }
+        sftp.on('error', swallowLateSftpError)
+        sftp.once('close', () => sftp.removeListener('error', swallowLateSftpError))
+        try {
+          const write = new Promise<void>((resolve, reject) => {
+            const ws = sftp.createWriteStream(remotePath)
+            let settled = false
+            const cleanup = (): void => {
+              sftp.removeListener('error', onError)
+              ws.removeListener('close', onClose)
+              ws.removeListener('error', onError)
+            }
+            const onClose = (): void => {
+              if (settled) {
+                return
+              }
+              settled = true
+              cleanup()
+              resolve()
+            }
+            const onError = (err: Error): void => {
+              if (settled) {
+                return
+              }
+              settled = true
+              cleanup()
+              reject(err)
+            }
+            sftp.prependOnceListener('error', onError)
+            ws.once('close', onClose)
+            ws.once('error', onError)
+            ws.end(contents)
+          })
+          await raceSftpFileTransferWithAbort(write, linkedSignal.signal, (onClose) => {
+            sftp.once('close', onClose)
+            endSftp()
+          })
+        } finally {
+          endSftp()
+        }
+        return
+      }
+      await writeFileViaSystemSsh(this.target, remotePath, contents, {
+        signal: linkedSignal.signal,
+        hostPlatform: options?.hostPlatform,
+        ...this.getSystemSshBuildArgsOptions()
+      })
+    } finally {
+      linkedSignal.dispose()
+    }
+  }
+
+  async writeBuffer(
+    remotePath: string,
+    contents: Buffer,
+    options?: SshRemoteFileOptions & { append?: boolean; exclusive?: boolean }
   ): Promise<void> {
     if (!this.useSystemSshTransport) {
       const sftp = await this.sftp()
-      const swallowLateSftpError = (): void => {}
-      sftp.on('error', swallowLateSftpError)
       try {
-        await new Promise<void>((resolve, reject) => {
-          const ws = sftp.createWriteStream(remotePath)
-          let settled = false
-          const cleanup = (): void => {
-            ws.removeListener('close', onClose)
-            ws.removeListener('error', onError)
-          }
-          const onClose = (): void => {
-            if (settled) {
-              return
-            }
-            settled = true
-            cleanup()
-            resolve()
-          }
-          const onError = (err: Error): void => {
-            sftp.removeListener('error', onError)
-            if (settled) {
-              return
-            }
-            settled = true
-            cleanup()
-            reject(err)
-          }
-          sftp.prependOnceListener('error', onError)
-          ws.once('close', onClose)
-          ws.once('error', onError)
-          ws.end(contents)
-        })
+        const { uploadBuffer } = await import('./sftp-upload')
+        await uploadBuffer(sftp, contents, remotePath, options)
       } finally {
         sftp.end()
-        setImmediate(() => {
-          sftp.removeListener('error', swallowLateSftpError)
-        })
       }
       return
     }
-    await writeFileViaSystemSsh(this.target, remotePath, contents, {
+    await writeBufferViaSystemSsh(this.target, remotePath, contents, {
       signal: this.systemOperationAbortController.signal,
-      hostPlatform: options?.hostPlatform
+      hostPlatform: options?.hostPlatform,
+      append: options?.append,
+      exclusive: options?.exclusive,
+      ...this.getSystemSshBuildArgsOptions()
     })
   }
 
@@ -256,6 +583,12 @@ export class SshConnection {
         return
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err))
+
+        // Why: a concurrent disconnect() already set 'disconnected'; a cancelled
+        // attempt's late error must not overwrite it with auth-failed/error.
+        if (this.disposed) {
+          throw lastError
+        }
 
         if (isAuthError(lastError) || isPassphraseError(lastError)) {
           this.setState('auth-failed', lastError.message)
@@ -288,9 +621,30 @@ export class SshConnection {
       () => null
     )
     if (shouldUseSystemSshTransport(this.target, resolved)) {
-      await this.doSystemSshProbe(connectGeneration)
+      await this.doSystemSshProbeWithControlMasterRetry(connectGeneration, resolved)
       return
     }
+    // Why: ssh2 has no gssapi-with-mic support, so hosts that explicitly
+    // request GSSAPIAuthentication try Kerberos SSO via the system OpenSSH
+    // binary first. Restrict the probe to GSSAPI so missing tickets fall through
+    // to Orca's existing key and credential-prompt path.
+    if (this.target.gssapiAuthentication === true) {
+      try {
+        await this.doSystemSshProbeWithControlMasterRetry(connectGeneration, resolved, true)
+        return
+      } catch (probeErr) {
+        if (this.disposed || !this.isCurrentConnectAttempt(connectGeneration)) {
+          throw probeErr
+        }
+      }
+    }
+    // Why: a synchronous spawn throw (no system ssh binary) bypasses the probe's
+    // own catch, so the ssh2 fall-through must clear all system-transport state
+    // itself — otherwise exec/sftp keep routing through the failed transport.
+    this.systemSshResolvedConfig = null
+    this.systemSshControlMasterDisabledForSession = false
+    this.systemSshGssapiOnlyForSession = false
+    this.useSystemSshTransport = false
 
     const config = buildConnectConfig(this.target, resolved)
 
@@ -325,9 +679,12 @@ export class SshConnection {
         try {
           // Why: on macOS, per-app network policy can block Orca's direct
           // TCP socket while the system OpenSSH binary is still allowed.
-          await this.doSystemSshProbe(connectGeneration)
+          await this.doSystemSshProbeWithControlMasterRetry(connectGeneration, resolved)
           return
         } catch {
+          this.systemSshResolvedConfig = null
+          this.systemSshControlMasterDisabledForSession = false
+          this.systemSshGssapiOnlyForSession = false
           this.useSystemSshTransport = false
           throw err
         }
@@ -366,7 +723,15 @@ export class SshConnection {
               throw keyErr
             }
             authError = keyErr
-            if (isPassphraseError(authError) && !this.cachedPassphrase) {
+            // Why: when the effective config enables GSSAPI, let the reactive
+            // system-ssh probe (below) try a Kerberos ticket before prompting
+            // for the key passphrase; the general passphrase prompt still runs
+            // if that probe fails, since passphrasePromptHandled stays false.
+            if (
+              isPassphraseError(authError) &&
+              !this.cachedPassphrase &&
+              !isGssapiSystemSshFallbackCandidate(authError, this.target, resolved)
+            ) {
               passphrasePromptHandled = true
               const detail = this.target.identityFile || resolved?.identityFile?.[0] || '(unknown)'
               const val = await this.callbacks.onCredentialRequest?.(
@@ -383,6 +748,28 @@ export class SshConnection {
               }
             }
           }
+        }
+      }
+
+      // Why: a Kerberos ticket may authenticate where keys did not; try the
+      // system ssh binary before falling back to interactive prompts.
+      if (isGssapiSystemSshFallbackCandidate(authError, this.target, resolved)) {
+        this.proxyProcess?.kill()
+        this.proxyProcess = null
+        try {
+          await this.doSystemSshProbeWithControlMasterRetry(connectGeneration, resolved, true)
+          return
+        } catch {
+          this.systemSshResolvedConfig = null
+          this.systemSshControlMasterDisabledForSession = false
+          this.systemSshGssapiOnlyForSession = false
+          this.useSystemSshTransport = false
+        }
+        // Why: if a disconnect/reconnect superseded this attempt mid-probe, throw
+        // the cancellation error — not the stale ssh2 authError — so connect()
+        // does not post auth-failed after the target was deliberately disconnected.
+        if (this.disposed || !this.isCurrentConnectAttempt(connectGeneration)) {
+          throw this.createCancelledConnectAttemptError()
         }
       }
 
@@ -517,22 +904,195 @@ export class SshConnection {
       })
     } catch (err) {
       this.useSystemSshTransport = false
+      this.systemSshResolvedConfig = null
       throw err
     }
   }
 
+  private async doSystemSshProbeWithControlMasterRetry(
+    connectGeneration: number,
+    resolved: SshResolvedConfig | null,
+    gssapiOnly = false
+  ): Promise<void> {
+    this.systemSshResolvedConfig = cloneResolvedConfig(resolved)
+    this.systemSshControlMasterDisabledForSession = false
+    this.systemSshGssapiOnlyForSession = gssapiOnly
+    const controlPath = getOrcaControlSocketPath(this.target, {
+      resolvedConfig: this.systemSshResolvedConfig,
+      gssapiOnly: this.systemSshGssapiOnlyForSession
+    })
+    try {
+      await this.doSystemSshProbe(connectGeneration)
+    } catch (err) {
+      if (!controlPath || this.disposed || connectGeneration !== this.connectGeneration) {
+        throw err
+      }
+      removeControlSocketPath(controlPath)
+      this.systemSshResolvedConfig = cloneResolvedConfig(resolved)
+      this.systemSshControlMasterDisabledForSession = true
+      try {
+        await this.doSystemSshProbe(connectGeneration)
+      } catch (retryErr) {
+        this.systemSshControlMasterDisabledForSession = false
+        throw retryErr
+      }
+    }
+  }
+
+  private async spawnSystemSshWithControlMasterRetry(
+    controlPath: string | null,
+    connectGeneration: number
+  ): Promise<SystemSshProcess> {
+    try {
+      return await this.spawnAndWaitForSystemSsh(connectGeneration)
+    } catch (err) {
+      if (!this.isCurrentConnectAttempt(connectGeneration)) {
+        throw this.createCancelledConnectAttemptError()
+      }
+      if (!controlPath) {
+        throw err
+      }
+      removeControlSocketPath(controlPath)
+      this.systemSshControlMasterDisabledForSession = true
+      if (!this.isCurrentConnectAttempt(connectGeneration)) {
+        throw this.createCancelledConnectAttemptError()
+      }
+      try {
+        return await this.spawnAndWaitForSystemSsh(connectGeneration)
+      } catch (retryErr) {
+        if (this.isCurrentConnectAttempt(connectGeneration)) {
+          this.systemSshControlMasterDisabledForSession = false
+        }
+        throw retryErr
+      }
+    }
+  }
+
+  private async spawnAndWaitForSystemSsh(connectGeneration: number): Promise<SystemSshProcess> {
+    if (!this.isCurrentConnectAttempt(connectGeneration)) {
+      throw this.createCancelledConnectAttemptError()
+    }
+    const proc = spawnSystemSsh(this.target, this.getSystemSshBuildArgsOptions())
+    this.systemSsh = proc
+    let settled = false
+    await new Promise<void>((resolve, reject) => {
+      let timeout: ReturnType<typeof setTimeout>
+      const clearCurrentProcess = (): void => {
+        if (this.systemSsh === proc) {
+          this.systemSsh = null
+        }
+      }
+      const cleanup = (): void => {
+        clearTimeout(timeout)
+        proc.stdout.off('data', onReady)
+      }
+      const settle = (callback: () => void): void => {
+        if (settled) {
+          return
+        }
+        settled = true
+        cleanup()
+        callback()
+      }
+      const cancelStartup = (): void => {
+        clearCurrentProcess()
+        proc.kill()
+        reject(this.createCancelledConnectAttemptError())
+      }
+      const onReady = (): void => {
+        // Why: direct system SSH startup has the same late-ready race as ssh2;
+        // disconnect/reconnect must own the generation before state can flip.
+        if (!this.isCurrentConnectAttempt(connectGeneration)) {
+          settle(cancelStartup)
+          return
+        }
+        settle(resolve)
+      }
+      timeout = setTimeout(() => {
+        settle(() => {
+          clearCurrentProcess()
+          proc.kill()
+          reject(new Error('System SSH connection timed out'))
+        })
+      }, CONNECT_TIMEOUT_MS)
+      proc.stdout.once('data', onReady)
+      proc.onExit((code) => {
+        if (settled) {
+          return
+        }
+        settle(() => {
+          clearCurrentProcess()
+          if (!this.isCurrentConnectAttempt(connectGeneration)) {
+            reject(this.createCancelledConnectAttemptError())
+            return
+          }
+          reject(
+            new Error(
+              code !== 0
+                ? `System SSH exited with code ${code}`
+                : 'System SSH exited before producing output'
+            )
+          )
+        })
+      })
+    })
+    if (!this.isCurrentConnectAttempt(connectGeneration)) {
+      if (this.systemSsh === proc) {
+        this.systemSsh = null
+      }
+      proc.kill()
+      throw this.createCancelledConnectAttemptError()
+    }
+    return proc
+  }
+
+  private isCurrentConnectAttempt(connectGeneration: number): boolean {
+    return !this.disposed && connectGeneration === this.connectGeneration
+  }
+
+  private createCancelledConnectAttemptError(): Error {
+    return new Error('SSH connection attempt was cancelled')
+  }
+
   private spawnTrackedSystemSshCommand(command: string, options?: SshExecOptions): ClientChannel {
+    if (options?.signal?.aborted) {
+      throw createSshOperationAbortError()
+    }
+    const buildArgsOptions = this.getSystemSshBuildArgsOptions()
+    const commandOptions =
+      options === undefined && Object.keys(buildArgsOptions).length === 0
+        ? undefined
+        : { ...options, ...buildArgsOptions }
     const channel =
-      options === undefined
+      commandOptions === undefined
         ? spawnSystemSshCommand(this.target, command)
-        : spawnSystemSshCommand(this.target, command, options)
+        : spawnSystemSshCommand(this.target, command, commandOptions)
     this.systemCommandChannels.add(channel)
+    const onAbort = (): void => {
+      channel.close()
+    }
     const cleanup = (): void => {
+      options?.signal?.removeEventListener('abort', onAbort)
       this.systemCommandChannels.delete(channel)
     }
+    options?.signal?.addEventListener('abort', onAbort, { once: true })
     channel.once('close', cleanup)
     channel.once('error', cleanup)
     return channel
+  }
+
+  private getSystemSshBuildArgsOptions(): SystemSshBuildArgsOptions {
+    const options: SystemSshBuildArgsOptions = {}
+    if (this.systemSshResolvedConfig) {
+      options.resolvedConfig = this.systemSshResolvedConfig
+    }
+    if (this.systemSshControlMasterDisabledForSession) {
+      options.disableControlMaster = true
+    }
+    if (this.systemSshGssapiOnlyForSession) {
+      options.gssapiOnly = true
+    }
+    return options
   }
 
   // Why: ssh2 may destroy the proxy socket on auth failure, so credential
@@ -710,6 +1270,9 @@ export class SshConnection {
     this.systemCommandChannels.clear()
     this.systemSsh?.kill()
     this.systemSsh = null
+    this.systemSshResolvedConfig = null
+    this.systemSshControlMasterDisabledForSession = false
+    this.systemSshGssapiOnlyForSession = false
     this.useSystemSshTransport = false
   }
 
@@ -717,39 +1280,35 @@ export class SshConnection {
     if (this.disposed) {
       throw new Error('Connection disposed')
     }
+    const connectGeneration = ++this.connectGeneration
     this.systemSsh?.kill()
     this.systemSsh = null
+    this.systemSshResolvedConfig = null
+    this.systemSshControlMasterDisabledForSession = false
+    this.systemSshGssapiOnlyForSession = false
+    this.useSystemSshTransport = false
     this.setState('connecting')
     try {
-      const proc = spawnSystemSsh(this.target)
-      this.systemSsh = proc
-      let settled = false
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          settled = true
-          proc.kill()
-          reject(new Error('System SSH connection timed out'))
-        }, CONNECT_TIMEOUT_MS)
-        proc.stdout.once('data', () => {
-          settled = true
-          clearTimeout(timeout)
-          resolve()
-        })
-        proc.onExit((code) => {
-          if (settled) {
-            return
-          }
-          settled = true
-          clearTimeout(timeout)
-          reject(
-            new Error(
-              code !== 0
-                ? `System SSH exited with code ${code}`
-                : 'System SSH exited before producing output'
-            )
-          )
-        })
+      const resolved = await resolveWithSshG(this.target.configHost || this.target.label).catch(
+        () => null
+      )
+      if (!this.isCurrentConnectAttempt(connectGeneration)) {
+        throw this.createCancelledConnectAttemptError()
+      }
+      this.systemSshResolvedConfig = cloneResolvedConfig(resolved)
+      const controlPath = getOrcaControlSocketPath(this.target, {
+        resolvedConfig: this.systemSshResolvedConfig
       })
+      const proc = await this.spawnSystemSshWithControlMasterRetry(controlPath, connectGeneration)
+      if (!this.isCurrentConnectAttempt(connectGeneration)) {
+        if (this.systemSsh === proc) {
+          this.systemSsh = null
+        }
+        proc.kill()
+        throw this.createCancelledConnectAttemptError()
+      }
+      this.systemSsh = proc
+      this.useSystemSshTransport = true
       this.setState('connected')
       // Why: register reconnection handler only after the initial handshake
       // succeeds. The onExit registered above guards with `settled` so it
@@ -762,6 +1321,13 @@ export class SshConnection {
       })
       return proc
     } catch (err) {
+      if (!this.isCurrentConnectAttempt(connectGeneration)) {
+        throw err
+      }
+      this.useSystemSshTransport = false
+      this.systemSshResolvedConfig = null
+      this.systemSshControlMasterDisabledForSession = false
+      this.systemSshGssapiOnlyForSession = false
       this.setState('error', err instanceof Error ? err.message : String(err))
       throw err
     }
@@ -788,6 +1354,9 @@ export class SshConnection {
     this.systemCommandChannels.clear()
     this.systemSsh?.kill()
     this.systemSsh = null
+    this.systemSshResolvedConfig = null
+    this.systemSshControlMasterDisabledForSession = false
+    this.systemSshGssapiOnlyForSession = false
     this.useSystemSshTransport = false
     this.setState('disconnected')
   }

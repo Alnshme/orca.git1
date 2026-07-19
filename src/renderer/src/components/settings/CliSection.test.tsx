@@ -5,23 +5,30 @@ import { CliSection } from './CliSection'
 
 const capturedPanel = vi.hoisted(() => ({
   props: null as null | {
+    command: string
+    installedCommand: string
     getPrerequisiteStatus: () => Promise<unknown>
     onBeforeOpenTerminal: () => Promise<void>
-  }
+  },
+  useInstalledAgentSkill: vi.fn()
 }))
 
 vi.mock('@/hooks/useInstalledAgentSkills', () => ({
   GLOBAL_AGENT_SKILL_SOURCE_KINDS: ['global'],
-  useInstalledAgentSkill: () => ({
-    installed: false,
-    loading: false,
-    error: null,
-    refresh: vi.fn()
-  })
+  useInstalledAgentSkill: capturedPanel.useInstalledAgentSkill
 }))
+
+capturedPanel.useInstalledAgentSkill.mockReturnValue({
+  installed: false,
+  loading: false,
+  error: null,
+  refresh: vi.fn()
+})
 
 vi.mock('./AgentSkillSetupPanel', () => ({
   AgentSkillSetupPanel: function AgentSkillSetupPanel(props: {
+    command: string
+    installedCommand: string
     getPrerequisiteStatus: () => Promise<unknown>
     onBeforeOpenTerminal: () => Promise<void>
   }) {
@@ -75,6 +82,19 @@ describe('CliSection project runtime defaults', () => {
     await capturedPanel.props?.getPrerequisiteStatus()
     await capturedPanel.props?.onBeforeOpenTerminal()
 
+    expect(capturedPanel.useInstalledAgentSkill).toHaveBeenCalledWith(
+      'orca-cli',
+      expect.objectContaining({
+        discoveryTarget: { runtime: 'wsl', wslDistro: 'Ubuntu' },
+        sourceKinds: ['global']
+      })
+    )
+    expect(capturedPanel.props?.command).toMatch(
+      /^& \{ \$PSNativeCommandArgumentPassing = 'Legacy'; wsl\.exe -d 'Ubuntu' -- sh -c 'eval \\"`printf %s [A-Za-z0-9+/=]+ \| base64 -d`\\"'/
+    )
+    expect(capturedPanel.props?.installedCommand).toMatch(
+      /^& \{ \$PSNativeCommandArgumentPassing = 'Legacy'; wsl\.exe -d 'Ubuntu' -- sh -c 'eval \\"`printf %s [A-Za-z0-9+/=]+ \| base64 -d`\\"'/
+    )
     expect(getWslInstallStatus).toHaveBeenCalledWith({ distro: 'Ubuntu' })
     expect(getWslInstallStatus).toHaveBeenCalledTimes(2)
   })

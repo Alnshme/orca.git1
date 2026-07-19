@@ -4,6 +4,7 @@ import type { AppState } from '../types'
 import type {
   BrowserCookieImportResult,
   BrowserCookieImportSummary,
+  BrowserCertificateFailure,
   BrowserHistoryEntry,
   BrowserLoadError,
   BrowserPage,
@@ -23,6 +24,7 @@ import {
 } from '../../../../shared/workspace-session-browser-history'
 import { pickNeighbor } from './tab-group-state'
 import { destroyWorkspaceWebviews } from './browser-webview-cleanup'
+import { pushRecentlyClosedTabKind } from './recently-closed-tabs'
 import {
   callRuntimeRpc,
   getActiveRuntimeTarget,
@@ -49,11 +51,16 @@ import {
   getExecutionHostIdForWorktree,
   getRuntimeEnvironmentIdForWorktree
 } from '@/lib/worktree-runtime-owner'
+import {
+  addAdditionalValidWorkspaceKeys,
+  type WorkspaceSessionHydrationOptions
+} from '@/lib/workspace-session-hydration-keys'
 
 type CreateBrowserTabOptions = {
   activate?: boolean
   title?: string
   sessionProfileId?: string | null
+  sessionPartition?: string | null
   // Why: callers like "Open Preview to the Side" need to place the new browser
   // tab in a specific (sibling or newly-split) group rather than the ambient
   // active group. Defaults to the worktree's current active group.
@@ -111,6 +118,7 @@ export type RemoteBrowserPageHandle = {
 export type BrowserSlice = {
   browserTabsByWorktree: Record<string, BrowserWorkspace[]>
   browserPagesByWorkspace: Record<string, BrowserPage[]>
+  browserCertificateFailuresByPageId: Record<string, BrowserCertificateFailure>
   browserAnnotationsByPageId: Record<string, BrowserPageAnnotation[]>
   remoteBrowserPageHandlesByPageId: Record<string, RemoteBrowserPageHandle>
   activeBrowserTabId: string | null
@@ -153,6 +161,10 @@ export type BrowserSlice = {
   consumeAddressBarFocusRequest: (pageId: string) => boolean
   updateBrowserTabPageState: (pageId: string, updates: BrowserTabPageState) => void
   updateBrowserPageState: (pageId: string, updates: BrowserTabPageState) => void
+  setBrowserPageCertificateFailure: (
+    pageId: string,
+    failure: BrowserCertificateFailure | null
+  ) => void
   setBrowserTabUrl: (pageId: string, url: string) => void
   setBrowserPageUrl: (pageId: string, url: string) => void
   setRemoteBrowserPageHandle: (pageId: string, handle: RemoteBrowserPageHandle) => void
@@ -167,8 +179,15 @@ export type BrowserSlice = {
   addBrowserPageAnnotation: (annotation: BrowserPageAnnotation) => void
   deleteBrowserPageAnnotation: (pageId: string, annotationId: string) => void
   clearBrowserPageAnnotations: (pageId: string) => void
-  hydrateBrowserSession: (session: WorkspaceSessionState) => void
-  switchBrowserTabProfile: (workspaceId: string, profileId: string | null) => void
+  hydrateBrowserSession: (
+    session: WorkspaceSessionState,
+    options?: WorkspaceSessionHydrationOptions
+  ) => void
+  switchBrowserTabProfile: (
+    workspaceId: string,
+    profileId: string | null,
+    sessionPartition?: string | null
+  ) => void
   browserSessionProfiles: BrowserSessionProfile[]
   browserSessionProfilesByHostId: Partial<Record<ExecutionHostId, BrowserSessionProfile[]>>
   browserSessionImportState: {
@@ -323,12 +342,14 @@ function buildWorkspaceFromPage(
   worktreeId: string,
   page: BrowserPage,
   pageIds: string[],
-  sessionProfileId?: string | null
+  sessionProfileId?: string | null,
+  sessionPartition?: string | null
 ): BrowserWorkspace {
   return {
     id,
     worktreeId,
     sessionProfileId: sessionProfileId ?? null,
+    sessionPartition: sessionPartition ?? null,
     activePageId: page.id,
     pageIds,
     url: page.url,
@@ -458,6 +479,7 @@ function findPage(
 export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = (set, get) => ({
   browserTabsByWorktree: {},
   browserPagesByWorkspace: {},
+  browserCertificateFailuresByPageId: {},
   browserAnnotationsByPageId: {},
   remoteBrowserPageHandlesByPageId: {},
   activeBrowserTabId: null,
@@ -506,7 +528,8 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       worktreeId,
       page,
       [page.id],
-      sessionProfileId
+      sessionProfileId,
+      options?.sessionPartition
     )
 
     set((s) => {
@@ -615,18 +638,16 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
           get().recordFeatureInteraction('browser-tab-created')
           return
         }
-      } catch {
-        // Fall through to the client-local fallback below.
+      } catch (error) {
+        // Why: a remote-owned workspace must NOT silently fall back to a local
+        // desktop browser tab — that creates confusing split ownership. Headless
+        // remotes that support browser panes advertise browser.headless.v1 and
+        // succeed above; if creation fails, surface it instead of going local.
+        console.warn(
+          '[browser] remote browser tab creation failed:',
+          error instanceof Error ? error.message : String(error)
+        )
       }
-      // Why: headless remote runtimes cannot host browser panes yet. Keep the
-      // workspace remote-owned, but open this browser page on the desktop client.
-      get().createBrowserTab(worktreeId, defaultUrl, {
-        title: translate('auto.store.slices.browser.d175274b6d', 'New Browser Tab'),
-        focusAddressBar: true,
-        targetGroupId: groupId,
-        browserRuntimeEnvironmentId: null
-      })
-      get().recordFeatureInteraction('browser-tab-created')
       return
     }
     get().createBrowserTab(worktreeId, defaultUrl, {
@@ -661,8 +682,12 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       const nextBrowserPagesByWorkspace = { ...s.browserPagesByWorkspace }
       delete nextBrowserPagesByWorkspace[tabId]
       const nextBrowserAnnotationsByPageId = { ...s.browserAnnotationsByPageId }
+      const nextBrowserCertificateFailuresByPageId = {
+        ...s.browserCertificateFailuresByPageId
+      }
       for (const page of closedPages) {
         delete nextBrowserAnnotationsByPageId[page.id]
+        delete nextBrowserCertificateFailuresByPageId[page.id]
       }
       remotePagesToClose = closedPages.flatMap((page) => {
         const handle = s.remoteBrowserPageHandlesByPageId[page.id]
@@ -713,6 +738,11 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
         { workspace: closedWorkspace, pages: closedPages },
         ...existingSnapshots.filter((entry) => entry.workspace.id !== closedWorkspace.id)
       ].slice(0, 10)
+      const nextRecentlyClosedTabKindsByWorktree = pushRecentlyClosedTabKind(
+        s.recentlyClosedTabKindsByWorktree,
+        owningWorktreeId,
+        'browser'
+      )
 
       const nextRecentlyClosedBrowserPagesByWorkspace = {
         ...s.recentlyClosedBrowserPagesByWorkspace
@@ -744,8 +774,10 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
         pendingAddressBarFocusByTabId: nextPendingAddressBarFocusByTabId,
         activeTabTypeByWorktree: nextActiveTabTypeByWorktree,
         recentlyClosedBrowserTabsByWorktree: nextRecentlyClosedBrowserTabsByWorktree,
+        recentlyClosedTabKindsByWorktree: nextRecentlyClosedTabKindsByWorktree,
         recentlyClosedBrowserPagesByWorkspace: nextRecentlyClosedBrowserPagesByWorkspace,
         remoteBrowserPageHandlesByPageId: nextRemoteBrowserPageHandlesByPageId,
+        browserCertificateFailuresByPageId: nextBrowserCertificateFailuresByPageId,
         browserAnnotationsByPageId: nextBrowserAnnotationsByPageId
       }
     })
@@ -821,12 +853,14 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
     const snap = entryToRestore.workspace
     const pages = entryToRestore.pages
     const sessionProfileId = snap.sessionProfileId ?? null
+    const sessionPartition = snap.sessionPartition ?? null
 
     if (pages.length === 0) {
       const restored = get().createBrowserTab(worktreeId, snap.url, {
         title: snap.title,
         activate: true,
-        sessionProfileId
+        sessionProfileId,
+        sessionPartition
       })
       return get().browserTabsByWorktree[worktreeId]?.find((tab) => tab.id === restored.id) ?? null
     }
@@ -838,6 +872,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       title: firstPage.title,
       activate: true,
       sessionProfileId,
+      sessionPartition,
       browserRuntimeEnvironmentId: firstPage.browserRuntimeEnvironmentId
     })
 
@@ -1017,6 +1052,10 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       delete nextRemoteBrowserPageHandlesByPageId[pageId]
       const nextBrowserAnnotationsByPageId = { ...s.browserAnnotationsByPageId }
       delete nextBrowserAnnotationsByPageId[pageId]
+      const nextBrowserCertificateFailuresByPageId = {
+        ...s.browserCertificateFailuresByPageId
+      }
+      delete nextBrowserCertificateFailuresByPageId[pageId]
 
       return {
         browserPagesByWorkspace: {
@@ -1049,6 +1088,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
           )
         ),
         remoteBrowserPageHandlesByPageId: nextRemoteBrowserPageHandlesByPageId,
+        browserCertificateFailuresByPageId: nextBrowserCertificateFailuresByPageId,
         browserAnnotationsByPageId: nextBrowserAnnotationsByPageId
       }
     })
@@ -1344,6 +1384,32 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       }
       return nextState
     })
+    if (updates.loadError === null) {
+      get().setBrowserPageCertificateFailure(pageId, null)
+    }
+  },
+
+  setBrowserPageCertificateFailure: (pageId, failure) => {
+    set((s) => {
+      const current = s.browserCertificateFailuresByPageId[pageId]
+      if (failure === null) {
+        if (!current) {
+          return s
+        }
+        const nextFailures = { ...s.browserCertificateFailuresByPageId }
+        delete nextFailures[pageId]
+        return { browserCertificateFailuresByPageId: nextFailures }
+      }
+      if (!findPage(s.browserPagesByWorkspace, pageId) || current === failure) {
+        return s
+      }
+      return {
+        browserCertificateFailuresByPageId: {
+          ...s.browserCertificateFailuresByPageId,
+          [pageId]: failure
+        }
+      }
+    })
   },
 
   setBrowserTabUrl: (pageId, url) => get().setBrowserPageUrl(pageId, url),
@@ -1402,6 +1468,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
           : {})
       }
     })
+    get().setBrowserPageCertificateFailure(pageId, null)
   },
 
   setRemoteBrowserPageHandle: (pageId, handle) => {
@@ -1495,7 +1562,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       return { browserAnnotationsByPageId: nextByPageId }
     }),
 
-  hydrateBrowserSession: (session) => {
+  hydrateBrowserSession: (session, options) => {
     const persistedTabsByWorktree = session.browserTabsByWorktree ?? {}
     const currentState = get()
     const validWorktreeIdsForCleanup = new Set(
@@ -1507,6 +1574,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
     for (const workspace of currentState.folderWorkspaces) {
       validWorktreeIdsForCleanup.add(folderWorkspaceKey(workspace.id))
     }
+    addAdditionalValidWorkspaceKeys(validWorktreeIdsForCleanup, options)
 
     // Why: mirror closeBrowserTab's contract — reducers are pure, imperative
     // side effects bracket them. Compute dropped workspaces first, destroy
@@ -1539,6 +1607,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
       for (const workspace of s.folderWorkspaces) {
         validWorktreeIds.add(folderWorkspaceKey(workspace.id))
       }
+      addAdditionalValidWorkspaceKeys(validWorktreeIds, options)
 
       const browserTabsByWorktree: Record<string, BrowserWorkspace[]> = {}
       const browserPagesByWorkspace: Record<string, BrowserPage[]> = {}
@@ -1663,6 +1732,7 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
         activeTabTypeByWorktree: nextActiveTabTypeByWorktree,
         activeTabType,
         remoteBrowserPageHandlesByPageId: {},
+        browserCertificateFailuresByPageId: {},
         browserAnnotationsByPageId: {},
         browserUrlHistory: normalizeBrowserHistoryEntries(session.browserUrlHistory ?? [])
       }
@@ -1685,13 +1755,17 @@ export const createBrowserSlice: StateCreator<AppState, [], [], BrowserSlice> = 
     }
   },
 
-  switchBrowserTabProfile: (workspaceId, profileId) => {
+  switchBrowserTabProfile: (workspaceId, profileId, sessionPartition) => {
     set((s) => {
       for (const [worktreeId, tabs] of Object.entries(s.browserTabsByWorktree)) {
         const tabIndex = tabs.findIndex((t) => t.id === workspaceId)
         if (tabIndex !== -1) {
           const updatedTabs = [...tabs]
-          updatedTabs[tabIndex] = { ...updatedTabs[tabIndex], sessionProfileId: profileId }
+          updatedTabs[tabIndex] = {
+            ...updatedTabs[tabIndex],
+            sessionProfileId: profileId,
+            sessionPartition: sessionPartition ?? null
+          }
           return {
             browserTabsByWorktree: {
               ...s.browserTabsByWorktree,

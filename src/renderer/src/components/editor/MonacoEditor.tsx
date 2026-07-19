@@ -5,6 +5,7 @@ handling, and editor-local UI overlays so split-pane state remains coherent. */
 import React, { useRef, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import type { editor } from 'monaco-editor'
+import { toast } from 'sonner'
 import type { MarkdownDocument } from '../../../../shared/types'
 import { useAppStore } from '@/store'
 import { scrollTopCache, cursorPositionCache, setWithLRU } from '@/lib/scroll-cache'
@@ -14,7 +15,11 @@ import { registerFileSearchSelectedTextProvider } from '@/lib/file-search-select
 
 import { useContextualCopySetup } from './useContextualCopySetup'
 import { MAX_REVEAL_CONTENT_WAIT_FRAMES, performReveal } from './monaco-reveal'
-import { syncContentOnMount, syncContentUpdate } from './monaco-content-sync'
+import {
+  syncContentOnMount,
+  syncContentUpdate,
+  type MonacoContentSyncMode
+} from './monaco-content-sync'
 import { getMonacoCodebaseSearchQuery } from './monaco-codebase-search'
 import {
   beginProgrammaticContentSync,
@@ -32,7 +37,7 @@ import {
   type MarkdownDocLinkDecorationController
 } from './monaco-markdown-doc-link-decorations'
 import { buildGitConflictDecorations, hasGitConflictMarkers } from './monaco-conflict-decorations'
-import { findWorktreeById } from '@/store/slices/worktree-helpers'
+import { selectWorktreeDiffComments } from '@/store/worktree-diff-comments-selector'
 import type { DiffComment } from '../../../../shared/types'
 import { isMarkdownComment } from '@/lib/diff-comment-compat'
 import { formatMarkdownReviewNotes, type MarkdownReviewNote } from '@/lib/markdown-review-notes'
@@ -43,13 +48,25 @@ import {
   getDiffCommentPopoverTop
 } from '../diff-comments/diff-comment-popover-position'
 import { isLinuxUserAgent } from '../terminal-pane/pane-helpers'
-import { installEditorSaveShortcut } from './editor-shortcuts'
+import {
+  installEditorAddReviewNoteShortcut,
+  installEditorSaveShortcut,
+  installMonacoEditorFindShortcut
+} from './editor-shortcuts'
 import { Plus } from 'lucide-react'
 import {
   getMonacoMarkdownSelectionAnnotationTarget,
   type MonacoMarkdownSelectionAnnotationTarget
 } from './monaco-markdown-selection-annotation'
 import { translate } from '@/i18n/i18n'
+import { handleMonacoLargeTextPaste } from './monaco-large-text-paste'
+import { buildFileEditorWordWrapOptions } from './file-editor-word-wrap-options'
+import {
+  clampMonacoAutoHeight,
+  getMonacoAutoHeightForContent,
+  isMonacoAutoHeightCapped
+} from './monaco-auto-height'
+import { installMonacoE2EProbe } from './monaco-e2e-probe'
 
 type MonacoEditorProps = {
   fileId: string
@@ -68,6 +85,7 @@ type MonacoEditorProps = {
   markdownAnnotationsEnabled?: boolean
   conflictDecorationsEnabled?: boolean
   readOnly?: boolean
+  liveTail?: boolean
   autoHeight?: boolean
 }
 
@@ -92,6 +110,7 @@ export default function MonacoEditor({
   markdownAnnotationsEnabled = false,
   conflictDecorationsEnabled = false,
   readOnly = false,
+  liveTail = false,
   autoHeight = false
 }: MonacoEditorProps): React.JSX.Element {
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
@@ -114,12 +133,16 @@ export default function MonacoEditor({
   // scroll position on unmount. Without this, a pending timer could fire after
   // cleanup and overwrite the correct value with a stale one.
   const scrollThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const propsRef = useRef({ relativePath, language, onSave })
+  const propsRef = useRef({ relativePath, language, onSave, onContentChange })
   // Why: assigning during render keeps the ref current before any event handler
   // or effect reads it, avoiding the one-render stale window that a useEffect
   // would introduce. Refs are mutable and don't trigger re-renders, so this is
   // safe to do unconditionally every render.
-  propsRef.current = { relativePath, language, onSave }
+  propsRef.current = { relativePath, language, onSave, onContentChange }
+  const readOnlyRef = useRef(readOnly)
+  readOnlyRef.current = readOnly
+  const contentSyncModeRef = useRef<MonacoContentSyncMode>('undoable')
+  contentSyncModeRef.current = readOnly && liveTail ? 'read-only-live-tail' : 'undoable'
 
   const settings = useAppStore((s) => s.settings)
   const editorFontZoomLevel = useAppStore((s) => s.editorFontZoomLevel)
@@ -131,22 +154,26 @@ export default function MonacoEditor({
   const scrollToDiffCommentId = useAppStore((s) => s.scrollToDiffCommentId)
   const setScrollToDiffCommentId = useAppStore((s) => s.setScrollToDiffCommentId)
   const allDiffComments = useAppStore((s): DiffComment[] | undefined =>
-    worktreeId ? findWorktreeById(s.worktreesByRepo, worktreeId)?.diffComments : undefined
+    selectWorktreeDiffComments(s, worktreeId)
   )
   const editorFontSize = computeEditorFontSize(
     settings?.terminalFontSize ?? 13,
     editorFontZoomLevel
   )
+  const editorFontFamily = settings?.terminalFontFamily || 'monospace'
+  const editorWordWrap = settings?.editorWordWrap
   const estimatedAutoHeight = useMemo(() => {
     if (!autoHeight) {
       return null
     }
-    const lineHeight = Math.ceil(editorFontSize * 1.45)
-    return Math.max(80, content.split(/\r?\n/).length * lineHeight + 18)
+    return getMonacoAutoHeightForContent(content, Math.ceil(editorFontSize * 1.45))
   }, [autoHeight, content, editorFontSize])
   const renderedEditorHeight = autoHeight
     ? (autoHeightContentHeight ?? estimatedAutoHeight ?? 80)
     : null
+  const autoHeightLineHeight = Math.ceil(editorFontSize * 1.45)
+  const autoHeightUsesInternalScroll =
+    autoHeight && isMonacoAutoHeightCapped(renderedEditorHeight, autoHeightLineHeight)
   // Why: `keepCurrentModel` retains Monaco models across unmounts, and
   // @monaco-editor/react skips its value→model sync on the first render after
   // a remount. Without explicit sync, external file changes that arrived
@@ -175,6 +202,10 @@ export default function MonacoEditor({
   const [commentPopover, setCommentPopover] = useState<MarkdownCommentPopoverState | null>(null)
   const [selectionAnnotationTarget, setSelectionAnnotationTarget] =
     useState<MonacoMarkdownSelectionAnnotationTarget | null>(null)
+  // Why: the Monaco mount closure installs its keydown listeners once, so the
+  // add-review-note shortcut reads the live selection target through a ref.
+  const selectionAnnotationTargetRef = useRef<MonacoMarkdownSelectionAnnotationTarget | null>(null)
+  selectionAnnotationTargetRef.current = selectionAnnotationTarget
   const isDark =
     settings?.theme === 'dark' ||
     (settings?.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
@@ -312,11 +343,13 @@ export default function MonacoEditor({
   // typing, so split panes must suppress the resulting onChange callback or a
   // freshly mounted markdown source view can mark the shared file dirty.
   const isApplyingProgrammaticContentRef = useRef(false)
+  const isApplyingLargePasteRef = useRef(false)
 
   const handleMount: OnMount = useCallback(
     (editorInstance, monaco) => {
       editorRef.current = editorInstance
       setMountedEditor(editorInstance)
+      const uninstallE2EProbe = installMonacoE2EProbe(editorInstance, filePath)
       let autoHeightSub: { dispose: () => void } | null = null
       let autoHeightFrame: number | null = null
       const updateAutoHeight = (): void => {
@@ -328,7 +361,12 @@ export default function MonacoEditor({
         }
         autoHeightFrame = window.requestAnimationFrame(() => {
           autoHeightFrame = null
-          setAutoHeightContentHeight(Math.ceil(editorInstance.getContentHeight()) + 1)
+          setAutoHeightContentHeight(
+            clampMonacoAutoHeight(
+              Math.ceil(editorInstance.getContentHeight()) + 1,
+              autoHeightLineHeight
+            )
+          )
         })
       }
       if (autoHeight) {
@@ -348,7 +386,11 @@ export default function MonacoEditor({
       beginProgrammaticContentSync(filePath)
       isApplyingProgrammaticContentRef.current = true
       try {
-        const didSyncOnMount = syncContentOnMount(editorInstance, contentRef.current)
+        const didSyncOnMount = syncContentOnMount(
+          editorInstance,
+          contentRef.current,
+          contentSyncModeRef.current
+        )
         if (didSyncOnMount) {
           lastSyncedContentRef.current = contentRef.current
         }
@@ -373,13 +415,24 @@ export default function MonacoEditor({
         return model.getValueInRange(selection)
       })
 
-      const cleanupSaveShortcut = installEditorSaveShortcut(
-        editorInstance.getContainerDomNode(),
-        () => {
-          const value = editorInstance.getValue()
-          propsRef.current.onSave(value)
+      const editorDomNode = editorInstance.getContainerDomNode()
+      const cleanupSaveShortcut = installEditorSaveShortcut(editorDomNode, () => {
+        const value = editorInstance.getValue()
+        propsRef.current.onSave(value)
+      })
+      const cleanupFindShortcut = installMonacoEditorFindShortcut(editorInstance)
+      // Opens the same composer as the selection "+" button; the target ref
+      // mirrors the last-rendered selection target and is null unless markdown
+      // annotations are enabled and text is selected.
+      const cleanupAddReviewNoteShortcut = installEditorAddReviewNoteShortcut(editorDomNode, () => {
+        const target = selectionAnnotationTargetRef.current
+        if (!target) {
+          return false
         }
-      )
+        setCommentPopover(target)
+        setSelectionAnnotationTarget(null)
+        return true
+      })
       const searchInFilesAction = editorInstance.addAction({
         id: 'orca.searchInFiles',
         label: translate('auto.components.editor.MonacoEditor.fd68ae03b3', 'Search in Files'),
@@ -401,6 +454,31 @@ export default function MonacoEditor({
           state.showRightSidebarSearch({ query })
         }
       })
+      const onLargeTextPaste = (event: ClipboardEvent): void => {
+        handleMonacoLargeTextPaste(editorInstance, event, {
+          readOnly: readOnlyRef.current,
+          onPasteStart: () => {
+            isApplyingLargePasteRef.current = true
+          },
+          onPasteResult: (result) => {
+            isApplyingLargePasteRef.current = false
+            if (result.status === 'pasted' || result.status === 'cancelled') {
+              const value = editorInstance.getValue()
+              lastSyncedContentRef.current = value
+              propsRef.current.onContentChange(value)
+            }
+            if (result.status === 'rejected' && result.reason === 'too-large') {
+              toast.error(
+                translate(
+                  'auto.components.editor.MonacoEditor.largePasteTooLarge',
+                  'Paste is too large.'
+                )
+              )
+            }
+          }
+        })
+      }
+      editorDomNode.addEventListener('paste', onLargeTextPaste, { capture: true })
 
       // Track cursor line for "copy path to line" feature
       const pos = editorInstance.getPosition()
@@ -453,6 +531,9 @@ export default function MonacoEditor({
         scrollStateSub.dispose()
         gutterMouseDownSub.dispose()
         cleanupSaveShortcut()
+        cleanupFindShortcut()
+        cleanupAddReviewNoteShortcut()
+        editorDomNode.removeEventListener('paste', onLargeTextPaste, { capture: true })
         searchInFilesAction.dispose()
         autoHeightSub?.dispose()
         if (autoHeightFrame !== null) {
@@ -461,6 +542,7 @@ export default function MonacoEditor({
         }
         conflictDecorationsRef.current?.clear()
         conflictDecorationsRef.current = null
+        uninstallE2EProbe()
         editorRef.current = null
         setMountedEditor(null)
         setCommentPopover(null)
@@ -510,6 +592,7 @@ export default function MonacoEditor({
       updateMarkdownCompletionDocuments,
       viewStateKey,
       autoHeight,
+      autoHeightLineHeight,
       worktreeId
     ]
   )
@@ -591,6 +674,10 @@ export default function MonacoEditor({
         // into the shared model, sibling panes must ignore the echoed onChange
         // or they'll treat the programmatic sync as a user edit and mark the
         // shared file dirty.
+        if (isApplyingLargePasteRef.current) {
+          lastSyncedContentRef.current = value
+          return
+        }
         if (
           shouldIgnoreMonacoContentChange({
             filePath,
@@ -618,7 +705,7 @@ export default function MonacoEditor({
     beginProgrammaticContentSync(filePath)
     isApplyingProgrammaticContentRef.current = true
     try {
-      syncContentUpdate(ed, content)
+      syncContentUpdate(ed, content, contentSyncModeRef.current)
       lastSyncedContentRef.current = content
     } finally {
       isApplyingProgrammaticContentRef.current = false
@@ -659,14 +746,15 @@ export default function MonacoEditor({
 
   // Update editor options when settings change
   useEffect(() => {
-    if (!editorRef.current || !settings) {
+    if (!editorRef.current) {
       return
     }
     editorRef.current.updateOptions({
       fontSize: editorFontSize,
-      fontFamily: settings.terminalFontFamily || 'monospace'
+      fontFamily: editorFontFamily,
+      ...buildFileEditorWordWrapOptions(editorWordWrap)
     })
-  }, [editorFontSize, settings])
+  }, [editorFontFamily, editorFontSize, editorWordWrap])
 
   useEffect(() => {
     markdownDocLinkDecorationsRef.current?.refresh()
@@ -774,7 +862,9 @@ export default function MonacoEditor({
       <Editor
         height={renderedEditorHeight === null ? '100%' : `${renderedEditorHeight}px`}
         language={language}
-        value={content}
+        // Why: Orca's mount/layout reconciliation is the sole post-mount content
+        // owner; the wrapper's controlled read-only path would also call setValue.
+        defaultValue={content}
         theme={isDark ? 'vs-dark' : 'vs'}
         onChange={handleChange}
         onMount={handleMount}
@@ -785,15 +875,20 @@ export default function MonacoEditor({
           // setting into DiffViewer/DiffSectionItem would have no effect.
           minimap: { enabled: settings?.editorMinimapEnabled ?? false },
           scrollBeyondLastLine: false,
-          wordWrap: 'on',
+          ...buildFileEditorWordWrapOptions(editorWordWrap),
           fontSize: editorFontSize,
-          fontFamily: settings?.terminalFontFamily || 'monospace',
+          fontFamily: editorFontFamily,
           lineNumbers: 'on',
           renderLineHighlight: 'line',
           automaticLayout: true,
           tabSize: 2,
           readOnly,
-          scrollbar: autoHeight ? { vertical: 'hidden', handleMouseWheel: false } : undefined,
+          scrollbar: autoHeight
+            ? {
+                vertical: autoHeightUsesInternalScroll ? 'auto' : 'hidden',
+                handleMouseWheel: autoHeightUsesInternalScroll
+              }
+            : undefined,
           smoothScrolling: true,
           cursorSmoothCaretAnimation: 'off',
           padding: { top: 0 },

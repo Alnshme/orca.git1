@@ -6,8 +6,15 @@ import { translate } from '@/i18n/i18n'
 import { translateSearchKeyword } from './settings-search-keywords'
 import { SHOW_UI_LANGUAGE_SETTING } from '@/i18n/supported-languages'
 import { getStatusBarToggles } from './appearance-status-bar-search'
+import { getUsagePercentageDisplayEntry } from './appearance-usage-percentage-search'
+import { getMenuBarIconEntries, getSystemTrayEntries } from './appearance-system-presence-search'
 
-export { getStatusBarToggles }
+export {
+  getMenuBarIconEntries,
+  getStatusBarToggles,
+  getSystemTrayEntries,
+  getUsagePercentageDisplayEntry
+}
 
 export const getThemeEntries = createLocalizedCatalog((): SettingsSearchEntry[] => [
   {
@@ -146,13 +153,14 @@ export const getTitlebarEntries = createLocalizedCatalog((): SettingsSearchEntry
   }
 ])
 
-export const getStatusBarEntries = createLocalizedCatalog((): SettingsSearchEntry[] =>
-  getStatusBarToggles().map(({ title, description, keywords }) => ({
+export const getStatusBarEntries = createLocalizedCatalog((): SettingsSearchEntry[] => [
+  getUsagePercentageDisplayEntry(),
+  ...getStatusBarToggles().map(({ title, description, keywords }) => ({
     title,
     description,
     keywords
   }))
-)
+])
 
 export { getLeftSidebarAppearanceEntry, getSidebarEntries }
 
@@ -184,14 +192,36 @@ export const getAppIconEntries = createLocalizedCatalog((): SettingsSearchEntry[
   }
 ])
 
+const getAppearanceSectionEntries = createLocalizedCatalog((): SettingsSearchEntry[] => [
+  {
+    title: translate('auto.components.settings.AppearancePane.interfaceTitle', 'Interface')
+  },
+  {
+    title: translate('auto.components.settings.AppearancePane.terminalTitle', 'Terminal')
+  },
+  {
+    title: translate(
+      'auto.components.settings.AppearancePane.windowSidebarTitle',
+      'Window & Sidebar'
+    ),
+    description: translate(
+      'auto.components.settings.AppearancePane.windowSidebarSummary',
+      'Sidebar, status bar, and file explorer'
+    )
+  }
+])
+
 type AppearancePaneSearchOptions = {
   showWarpImport?: boolean
+  showSystemTray?: boolean
+  showMenuBarIcon?: boolean
 }
 
 function buildAppearancePaneSearchEntries(
   options: AppearancePaneSearchOptions
 ): SettingsSearchEntry[] {
   return [
+    ...getAppearanceSectionEntries(),
     ...getThemeEntries(),
     ...(SHOW_UI_LANGUAGE_SETTING ? getLanguageEntries() : []),
     ...getTypographyEntries(),
@@ -201,22 +231,18 @@ function buildAppearancePaneSearchEntries(
     ...getTitlebarEntries(),
     ...getStatusBarEntries(),
     ...getSidebarEntries(),
-    ...getAppIconEntries()
+    ...getAppIconEntries(),
+    ...getSystemTrayEntries(options),
+    ...getMenuBarIconEntries(options)
   ]
 }
-
-const getAppearancePaneSearchEntriesWithWarp = createLocalizedCatalog(() =>
-  buildAppearancePaneSearchEntries({ showWarpImport: true })
-)
-
-const getAppearancePaneSearchEntriesWithoutWarp = createLocalizedCatalog(() =>
-  buildAppearancePaneSearchEntries({ showWarpImport: false })
-)
 
 export function getAppearancePaneSearchEntries(
   options: AppearancePaneSearchOptions = {}
 ): SettingsSearchEntry[] {
-  return (options.showWarpImport ?? true)
-    ? getAppearancePaneSearchEntriesWithWarp()
-    : getAppearancePaneSearchEntriesWithoutWarp()
+  return buildAppearancePaneSearchEntries({
+    showWarpImport: options.showWarpImport ?? true,
+    showSystemTray: options.showSystemTray,
+    showMenuBarIcon: options.showMenuBarIcon
+  })
 }

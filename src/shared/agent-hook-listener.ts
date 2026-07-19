@@ -10,9 +10,9 @@
 // module uses only Node builtins (http/fs/crypto/net/path/url/os) — none of
 // which pull `electron` — so it is safe to import from `src/relay/`. See
 // docs/design/agent-status-over-ssh.md §3 ("relay normalizes; Orca routes").
-import type { IncomingMessage } from 'http'
-import { createHash, randomUUID } from 'crypto'
-import { homedir } from 'os'
+import type { IncomingMessage } from 'node:http'
+import { createHash, randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
 import {
   chmodSync,
   closeSync,
@@ -24,10 +24,28 @@ import {
   statSync,
   unlinkSync,
   writeFileSync
-} from 'fs'
-import { join } from 'path'
+} from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 
-import { parseAgentStatusPayload, type ParsedAgentStatusPayload } from './agent-status-types'
+import {
+  normalizeAgentStatusPayload,
+  parseAgentStatusPayload,
+  type AgentStatusState,
+  type AgentSubagentSnapshot,
+  type ParsedAgentStatusPayload
+} from './agent-status-types'
+import { isAskUserQuestionTool } from './agent-question-answered-intent'
+import {
+  claudeRosterHasWorkingSubagent,
+  claudeRosterToSnapshots,
+  claudeTeammateIdMatchesName,
+  finishClaudeSubagent,
+  foldClaudeBackgroundTasksIntoRoster,
+  readClaudeBackgroundAgentTasks,
+  removeClaudeTeammateByName,
+  upsertWorkingClaudeSubagent,
+  type ClaudeSubagentRoster
+} from './claude-subagent-roster'
 import { ORCA_HOOK_PROTOCOL_VERSION } from './agent-hook-types'
 import { REMOTE_AGENT_HOOK_ENV, type AgentHookSource } from './agent-hook-relay'
 import {
@@ -35,6 +53,16 @@ import {
   type AgentProviderSessionMetadata
 } from './agent-session-resume'
 import { parsePaneKey } from './stable-pane-id'
+import { isKnownHarnessInjectedUserTurnText } from './harness-injected-user-turns'
+import {
+  buildGrokChatHistoryPathCandidates,
+  findGrokChatHistoryBySessionId,
+  getCachedGrokChatHistoryBySessionId,
+  GROK_SESSION_ID_MAX_LENGTH,
+  isSafeGrokSessionId,
+  resolveGrokChatHistoryPathSync,
+  resolveGrokSessionsDir
+} from './grok-session-paths'
 
 /** Maximum request body size accepted by the listener (1 MB). */
 export const HOOK_REQUEST_MAX_BYTES = 1_000_000
@@ -77,6 +105,30 @@ export type HookListenerState = {
   lastStatusByPaneKey: Map<string, AgentHookEventPayload>
   antigravityCompletedTranscriptByPaneKey: Map<string, string>
   ampCompletedCacheKeys: Set<string>
+  /** Live subagents/teammates per Claude pane. Survives turn boundaries —
+   *  background children outlive the lead turn that spawned them. */
+  claudeSubagentRosterByPaneKey: Map<string, ClaudeSubagentRoster>
+  /** Last state derived from the LEAD session's own events (subagent-origin
+   *  events carry `agent_id` and are excluded). Needed so a SubagentStop can
+   *  re-emit the pane status without inventing a lead state. `interrupted`
+   *  persists here because a gated 'working' emit clamps the flag away, and
+   *  the eventual done (when the last child drains) must still carry it. */
+  claudeLeadStateByPaneKey: Map<string, ClaudeLeadTurnState>
+}
+
+export type ClaudeLeadTurnState = {
+  state: AgentStatusState
+  interrupted?: true
+  /** Set when the waiting state was induced by a subagent's PermissionRequest
+   *  or AskUserQuestion (those payloads carry `agent_id`). Only that agent's
+   *  next tool activity may clear the wait — other children's churn must not
+   *  dismiss a pending human-input card. */
+  waitingAgentId?: string
+  /** The lead state a child-induced wait displaced. Restored when the wait
+   *  clears — the lead may have already finished its turn, and inventing
+   *  'working' would leave the pane spinning after the roster drains (the
+   *  done-gate only ever downgrades done → working, never back). */
+  stateBeforeWait?: Pick<ClaudeLeadTurnState, 'state' | 'interrupted'>
 }
 
 export function createHookListenerState(): HookListenerState {
@@ -87,7 +139,9 @@ export function createHookListenerState(): HookListenerState {
     lastToolByPaneKey: new Map(),
     lastStatusByPaneKey: new Map(),
     antigravityCompletedTranscriptByPaneKey: new Map(),
-    ampCompletedCacheKeys: new Set()
+    ampCompletedCacheKeys: new Set(),
+    claudeSubagentRosterByPaneKey: new Map(),
+    claudeLeadStateByPaneKey: new Map()
   }
 }
 
@@ -97,6 +151,49 @@ export function clearPaneCacheState(state: HookListenerState, paneKey: string): 
   deletePaneScopedCacheEntry(state.lastStatusByPaneKey, paneKey)
   deletePaneScopedCacheEntry(state.antigravityCompletedTranscriptByPaneKey, paneKey)
   deletePaneScopedSetEntry(state.ampCompletedCacheKeys, paneKey)
+  state.claudeSubagentRosterByPaneKey.delete(paneKey)
+  state.claudeLeadStateByPaneKey.delete(paneKey)
+}
+
+function movePaneScopedMapEntries<T>(
+  map: Map<string, T>,
+  fromPaneKey: string,
+  toPaneKey: string
+): void {
+  for (const [key, value] of Array.from(map.entries())) {
+    if (key !== fromPaneKey && !key.startsWith(`${fromPaneKey}\0`)) {
+      continue
+    }
+    map.delete(key)
+    map.set(`${toPaneKey}${key.slice(fromPaneKey.length)}`, value)
+  }
+}
+
+function movePaneScopedSetEntries(set: Set<string>, fromPaneKey: string, toPaneKey: string): void {
+  for (const key of Array.from(set)) {
+    if (key !== fromPaneKey && !key.startsWith(`${fromPaneKey}\0`)) {
+      continue
+    }
+    set.delete(key)
+    set.add(`${toPaneKey}${key.slice(fromPaneKey.length)}`)
+  }
+}
+
+export function movePaneCacheState(
+  state: HookListenerState,
+  fromPaneKey: string,
+  toPaneKey: string
+): void {
+  if (fromPaneKey === toPaneKey) {
+    return
+  }
+  movePaneScopedMapEntries(state.lastPromptByPaneKey, fromPaneKey, toPaneKey)
+  movePaneScopedMapEntries(state.lastToolByPaneKey, fromPaneKey, toPaneKey)
+  movePaneScopedMapEntries(state.lastStatusByPaneKey, fromPaneKey, toPaneKey)
+  movePaneScopedMapEntries(state.antigravityCompletedTranscriptByPaneKey, fromPaneKey, toPaneKey)
+  movePaneScopedSetEntries(state.ampCompletedCacheKeys, fromPaneKey, toPaneKey)
+  movePaneScopedMapEntries(state.claudeSubagentRosterByPaneKey, fromPaneKey, toPaneKey)
+  movePaneScopedMapEntries(state.claudeLeadStateByPaneKey, fromPaneKey, toPaneKey)
 }
 
 function clearPaneTurnCacheState(state: HookListenerState, paneKey: string): void {
@@ -134,6 +231,8 @@ export function clearAllListenerCaches(state: HookListenerState): void {
   state.ampCompletedCacheKeys.clear()
   state.warnedVersions.clear()
   state.warnedEnvs.clear()
+  state.claudeSubagentRosterByPaneKey.clear()
+  state.claudeLeadStateByPaneKey.clear()
 }
 
 /** Emit warn-once diagnostics for cross-build (`version`) and dev-vs-prod
@@ -173,6 +272,8 @@ export function warnOnHookEnvOrVersionMismatch(
 
 export type AgentHookEventPayload = {
   paneKey: string
+  /** Ephemeral Orca launch identity stamped into the PTY env for this process. */
+  launchToken?: string
   tabId?: string
   worktreeId?: string
   /** Identifies the SSH connection the event arrived on, or null for local.
@@ -196,6 +297,9 @@ export type AgentHookEventPayload = {
   toolAgentType?: string
   /** Provider-owned conversation/session id needed to resume a sleeping agent. */
   providerSession?: AgentProviderSessionMetadata
+  /** Session identity update with no turn-state transition. The receiver uses
+   *  this to refresh durable resume metadata without showing a fake status row. */
+  providerSessionOnly?: boolean
   /** True when this event is a relay cache replay rather than a live hook. */
   isReplay?: boolean
   payload: ParsedAgentStatusPayload
@@ -311,6 +415,26 @@ type ExtractedPromptText = {
     | null
 }
 
+// Joins the `text` of an Anthropic-style content-block array ([{ type: 'text',
+// text }, ...]); plain string items are included too. Returns '' when nothing
+// textual is present so callers can fall through to the next prompt source.
+function contentBlockArrayText(value: unknown[]): string {
+  const parts: string[] = []
+  for (const item of value) {
+    if (typeof item === 'string') {
+      parts.push(item)
+      continue
+    }
+    if (item && typeof item === 'object') {
+      const text = (item as Record<string, unknown>).text
+      if (typeof text === 'string') {
+        parts.push(text)
+      }
+    }
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim()
+}
+
 function extractPromptText(hookPayload: Record<string, unknown>): ExtractedPromptText {
   const candidateKeys = [
     'prompt',
@@ -328,6 +452,16 @@ function extractPromptText(hookPayload: Record<string, unknown>): ExtractedPromp
       // surrounding whitespace would otherwise leak into UI and caches.
       return { text: value.trim(), source: key as Exclude<ExtractedPromptText['source'], null> }
     }
+    // Why: Kimi Code sends UserPromptSubmit `prompt` as a content-block array
+    // ([{ type: 'text', text }]) rather than a string. Extract its text for the
+    // genuine prompt keys. `message` stays string-only: it is the ambiguous
+    // status/permission field that hasExplicitUserPrompt intentionally distrusts.
+    if (key !== 'message' && Array.isArray(value)) {
+      const text = contentBlockArrayText(value)
+      if (text.length > 0) {
+        return { text, source: key as Exclude<ExtractedPromptText['source'], null> }
+      }
+    }
   }
   // Why: OpenCode's plugin sends MessagePart events with { role, text }. When
   // role === 'user', the text *is* the prompt — surface it even though
@@ -342,10 +476,16 @@ function extractPromptText(hookPayload: Record<string, unknown>): ExtractedPromp
 }
 
 function stripGrokUserQueryWrapper(promptText: string): string {
-  const match = promptText.match(/^<user_query>([\s\S]*?)(?:<\/user_query>)?$/)
+  const opener = '<user_query>'
+  if (!promptText.startsWith(opener)) {
+    return promptText
+  }
+  const closer = '</user_query>'
+  const wrappedText = promptText.slice(opener.length)
+  const text = wrappedText.endsWith(closer) ? wrappedText.slice(0, -closer.length) : wrappedText
   // Why: Grok emits the submitted prompt wrapped in its internal
   // `<user_query>` envelope; the status cache should hold the user text.
-  return match ? match[1].trim() : promptText
+  return text.trim()
 }
 
 function resolvePrompt(
@@ -354,6 +494,14 @@ function resolvePrompt(
   promptText: string,
   options?: { resetOnNewTurn?: boolean }
 ): string {
+  // Why: harness-injected turns (task notifications, system reminders) fire
+  // UserPromptSubmit but are not the user's ask — keep the cached real prompt
+  // instead of surfacing raw machinery tags in status labels. Match only known
+  // harness tags: a real prompt pasting a custom `<my-element>` must reset the
+  // turn, not be mistaken for machinery and leave the pane on a stale prompt.
+  if (isKnownHarnessInjectedUserTurnText(promptText)) {
+    return state.lastPromptByPaneKey.get(paneKey) ?? ''
+  }
   if (options?.resetOnNewTurn) {
     state.lastPromptByPaneKey.delete(paneKey)
   }
@@ -367,6 +515,11 @@ function resolvePrompt(
 export type ToolSnapshot = {
   toolName?: string
   toolInput?: string
+  /** Full JSON of an AskUserQuestion tool input, set only on the event that
+   *  carries it. Deliberately NOT inherited across events in resolveToolState
+   *  so it clears the moment the agent moves to a different tool / state and a
+   *  stale prompt can't linger on the emitted payload. */
+  interactivePrompt?: string
   hasToolUpdate?: boolean
   hasToolInputField?: boolean
   lastAssistantMessage?: string
@@ -402,6 +555,10 @@ function resolveToolState(
   const merged: ToolSnapshot = {
     toolName,
     toolInput,
+    // Why: do NOT inherit `previous.interactivePrompt`. The prompt is only
+    // valid for the single AskUserQuestion event that produced it; carrying it
+    // forward would leave a stale live card on the next tool/state change.
+    interactivePrompt: update.interactivePrompt,
     lastAssistantMessage: update.clearLastAssistantMessage
       ? undefined
       : (update.lastAssistantMessage ?? previous.lastAssistantMessage)
@@ -438,11 +595,19 @@ const TOOL_INPUT_KEYS_BY_TOOL: Record<string, readonly string[]> = {
   exec_command: ['cmd', 'command'],
   shell_command: ['cmd', 'command'],
   run_terminal_cmd: ['command'],
+  // Why: Grok maps Bash/Edit/Write to snake_case first-party tool names
+  // (run_terminal_command, search_replace, …). Without these keys the status
+  // row shows a blank toolInput for the bulk of Grok tool turns.
+  run_terminal_command: ['command'],
+  search_replace: ['file_path', 'path', 'filePath'],
+  write_to_file: ['TargetFile', 'path', 'file_path'],
   execute_code: ['code', 'command', 'cmd'],
   apply_patch: ['path', 'file_path'],
   view_image: ['path', 'file_path'],
   AskUser: ['question', 'prompt', 'message'],
   ask_user: ['question', 'prompt', 'message'],
+  AskUserQuestion: ['questions', 'question', 'prompt', 'message'],
+  ask_user_question: ['questions', 'question', 'prompt', 'message'],
   bash: ['command'],
   powershell: ['command'],
   create: ['path', 'file_path'],
@@ -463,7 +628,6 @@ const TOOL_INPUT_KEYS_BY_TOOL: Record<string, readonly string[]> = {
   skill_manage: ['action', 'name', 'file_path'],
   delegate_task: ['task', 'prompt', 'description'],
   view_file: ['AbsolutePath', 'path', 'file_path'],
-  write_to_file: ['TargetFile', 'path', 'file_path'],
   replace_file_content: ['TargetFile', 'path', 'file_path'],
   multi_replace_file_content: ['TargetFile', 'path', 'file_path'],
   list_dir: ['DirectoryPath', 'path'],
@@ -474,7 +638,9 @@ const TOOL_INPUT_KEYS_BY_TOOL: Record<string, readonly string[]> = {
   manage_task: ['TaskId', 'Action'],
   schedule: ['Prompt', 'DurationSeconds', 'CronExpression'],
   ask_question: ['question', 'questions'],
-  ask_permission: ['Action', 'Target', 'Reason']
+  ask_permission: ['Action', 'Target', 'Reason'],
+  spawn_subagent: ['prompt', 'description', 'subagent_type'],
+  open_page: ['url']
 }
 
 const FALLBACK_TOOL_INPUT_KEYS = [
@@ -561,7 +727,7 @@ function hasAnyOwnField(record: Record<string, unknown>, keys: readonly string[]
 }
 
 function toolUpdate(
-  fields: Pick<ToolSnapshot, 'toolName' | 'toolInput'>,
+  fields: Pick<ToolSnapshot, 'toolName' | 'toolInput' | 'interactivePrompt'>,
   options?: { hasToolInputField?: boolean }
 ): ToolSnapshot {
   return {
@@ -569,6 +735,88 @@ function toolUpdate(
     hasToolUpdate: true,
     hasToolInputField: options?.hasToolInputField === true
   }
+}
+
+/** Clear the active-tool metadata (name/input/prompt) so a just-failed tool
+ *  stops looking in-flight. Why: the compact sidebar prioritizes current-tool
+ *  metadata over the failure message, so a completed failed tool must no
+ *  longer look active or the error text stays hidden behind the tool name. */
+function clearActiveToolFieldsUpdate(): ToolSnapshot {
+  return toolUpdate(
+    { toolName: undefined, toolInput: undefined, interactivePrompt: undefined },
+    { hasToolInputField: true }
+  )
+}
+
+/** Capture the full AskUserQuestion tool input as a JSON string when the tool
+ *  is an AskUserQuestion variant; otherwise undefined so resolveToolState
+ *  clears any prior prompt. Kept agent-generic: callers pass whatever raw
+ *  tool-input object their hook payload exposed. */
+/** Drop the hook envelope keys a plugin merges into its event properties so
+ *  the serialized interactive prompt holds only the question structure. */
+function stripHookEnvelopeKeys(record: Record<string, unknown>): Record<string, unknown> {
+  const { hook_event_name: _h, hookEventName: _he, ...rest } = record
+  return rest
+}
+
+/** Short, single-line description of a tool call for an approval card (the
+ *  command for Bash, the path for file tools, else a clipped JSON preview). */
+function summarizeApprovalInput(toolInput: unknown): string {
+  if (toolInput && typeof toolInput === 'object') {
+    const obj = toolInput as Record<string, unknown>
+    const direct = obj.command ?? obj.file_path ?? obj.path ?? obj.url ?? obj.pattern
+    if (typeof direct === 'string' && direct.length > 0) {
+      return direct.length > 200 ? `${direct.slice(0, 200)}…` : direct
+    }
+  }
+  try {
+    const json = JSON.stringify(toolInput) ?? ''
+    return json.length > 200 ? `${json.slice(0, 200)}…` : json
+  } catch {
+    return ''
+  }
+}
+
+/** Capture a pending interactive prompt as a normalized JSON envelope:
+ *  - AskUserQuestion → the raw `{ questions: [...] }` structure (kind inferred
+ *    by the client from the `questions` key, kept stable for back-compat).
+ *  - any other tool on a PermissionRequest → `{ approval: { tool, summary } }`
+ *    so the client can render an Allow/Deny card.
+ *  Returns undefined otherwise so resolveToolState clears any prior prompt. */
+function deriveInteractivePrompt(
+  toolName: string | undefined,
+  toolInput: unknown,
+  eventName?: unknown
+): string | undefined {
+  // Why: providers vary event casing; any post-tool event means the question is
+  // no longer pending and must not recreate its answered live card.
+  const normalizedEventName = normalizeHookEventName(eventName)
+  const isPostToolEvent =
+    normalizedEventName === 'post_tool_use' || normalizedEventName === 'post_tool_use_failure'
+  if (
+    isAskUserQuestionTool(toolName) &&
+    !isPostToolEvent &&
+    toolInput !== undefined &&
+    toolInput !== null
+  ) {
+    try {
+      return JSON.stringify(toolInput)
+    } catch {
+      // Why: defend against circular/unserializable input from a buggy agent —
+      // a missing live card is better than throwing in the hook hot path.
+      return undefined
+    }
+  }
+  if (eventName === 'PermissionRequest' && typeof toolName === 'string' && toolName.length > 0) {
+    try {
+      return JSON.stringify({
+        approval: { tool: toolName, summary: summarizeApprovalInput(toolInput) }
+      })
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
 }
 
 function readFirstString(
@@ -628,8 +876,8 @@ const TRANSCRIPT_CHUNK_BYTES = 64 * 1024
 const TRANSCRIPT_MAX_SCAN_BYTES = 4 * 1024 * 1024
 const AMP_THREAD_ID_MAX_LENGTH = 256
 const AMP_MAX_SCOPED_THREAD_CACHE_KEYS = 32
-const GROK_SESSION_ID_MAX_LENGTH = 128
 const GROK_SESSION_CWD_MAX_LENGTH = 4096
+const GROK_HOME_ENVELOPE_MAX_LENGTH = 4096
 
 function extractAssistantTextFromLine(line: string): string | undefined {
   let entry: unknown
@@ -687,8 +935,12 @@ function extractAssistantContentText(content: unknown): string | undefined {
 }
 
 function extractAntigravityUserRequest(content: string): string | undefined {
-  const request = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/)
-  const text = request ? request[1] : content
+  const opener = '<USER_REQUEST>'
+  const startIndex = content.indexOf(opener)
+  const bodyStartIndex = startIndex === -1 ? -1 : startIndex + opener.length
+  const endIndex = bodyStartIndex === -1 ? -1 : content.indexOf('</USER_REQUEST>', bodyStartIndex)
+  const text =
+    bodyStartIndex === -1 || endIndex === -1 ? content : content.slice(bodyStartIndex, endIndex)
   const trimmed = text.trim()
   return trimmed.length > 0 ? trimmed : undefined
 }
@@ -780,14 +1032,12 @@ function readLastCommandCodeUserPromptEntryFromTranscript(
       }
       let lastPrompt: string | undefined
       let lastPromptOffset = 0
-      let lineStart = 0
-      for (const line of text.split('\n')) {
+      for (const { line, byteOffset } of iterateTranscriptLinesWithByteOffsets(text)) {
         const prompt = extractCommandCodeUserPromptFromLine(line.trim())
         if (prompt !== undefined) {
           lastPrompt = prompt
-          lastPromptOffset = textBasePosition + Buffer.byteLength(text.slice(0, lineStart), 'utf8')
+          lastPromptOffset = textBasePosition + byteOffset
         }
-        lineStart += line.length + 1
       }
       return lastPrompt
         ? {
@@ -805,6 +1055,24 @@ function readLastCommandCodeUserPromptEntryFromTranscript(
     }
   } catch {
     return undefined
+  }
+}
+
+function* iterateTranscriptLinesWithByteOffsets(
+  text: string
+): Generator<{ line: string; byteOffset: number }> {
+  let lineStart = 0
+  let byteOffset = 0
+
+  for (let index = 0; index <= text.length; index++) {
+    if (index < text.length && text.charCodeAt(index) !== 10) {
+      continue
+    }
+
+    const line = text.slice(lineStart, index)
+    yield { line, byteOffset }
+    byteOffset += Buffer.byteLength(line, 'utf8') + (index < text.length ? 1 : 0)
+    lineStart = index + 1
   }
 }
 
@@ -878,38 +1146,92 @@ function readBoundedString(
   return value && value.length <= maxLength ? value : undefined
 }
 
-function isSafeGrokSessionId(sessionId: string): boolean {
-  return /^[A-Za-z0-9_-]+$/.test(sessionId) && sessionId.length <= GROK_SESSION_ID_MAX_LENGTH
+function readGrokHomeEnvelope(record: Record<string, unknown>): string | undefined {
+  const value = readBoundedString(record, ['grokHome'], GROK_HOME_ENVELOPE_MAX_LENGTH)
+  if (!value || value !== value.trim() || !isAbsolute(value) || hasControlCharacter(value)) {
+    return undefined
+  }
+  return value
 }
 
-function getGrokChatHistoryPath(hookPayload: Record<string, unknown>): string | undefined {
+function hasControlCharacter(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0)
+    return code <= 0x1f || code === 0x7f
+  })
+}
+
+type GrokSessionMetadata = {
+  sessionId: string
+  cwd?: string
+  sessionsDir: string
+}
+
+function readGrokSessionMetadata(
+  hookPayload: Record<string, unknown>,
+  grokHome?: string
+): GrokSessionMetadata | undefined {
   const sessionId = readBoundedString(
     hookPayload,
     ['sessionId', 'session_id'],
     GROK_SESSION_ID_MAX_LENGTH
   )
+  if (!sessionId || !isSafeGrokSessionId(sessionId)) {
+    return undefined
+  }
   const cwd = readBoundedString(
     hookPayload,
     ['cwd', 'workspaceRoot', 'workspace_root'],
     GROK_SESSION_CWD_MAX_LENGTH
   )
-  if (!sessionId || !cwd || !isSafeGrokSessionId(sessionId)) {
+  // Why: hook scripts report the effective per-PTY/remote home; old scripts
+  // fall back to the listener runtime's Grok home for compatibility.
+  const sessionsDir = grokHome
+    ? join(grokHome, 'sessions')
+    : resolveGrokSessionsDir(process.env, homedir())
+  return { sessionId, cwd, sessionsDir }
+}
+
+function getGrokChatHistoryPath(
+  hookPayload: Record<string, unknown>,
+  grokHome?: string
+): string | undefined {
+  const metadata = readGrokSessionMetadata(hookPayload, grokHome)
+  if (!metadata) {
     return undefined
   }
-  return join(
-    homedir(),
-    '.grok',
-    'sessions',
-    encodeURIComponent(cwd),
-    sessionId,
-    'chat_history.jsonl'
+  const resolved = resolveGrokChatHistoryPathSync({
+    sessionId: metadata.sessionId,
+    cwd: metadata.cwd ?? null,
+    sessionsDir: metadata.sessionsDir
+  })
+  if (resolved) {
+    return resolved
+  }
+  const cached = getCachedGrokChatHistoryBySessionId(metadata.sessionsDir, metadata.sessionId)
+  if (cached) {
+    return cached
+  }
+  // Why: hasPendingAgentResultText only needs a plausible on-disk target when
+  // the file may not exist yet (SessionEnd can race the last write). Prefer a
+  // short-cwd candidate when available; async discovery caches slug groups.
+  if (!metadata.cwd) {
+    return undefined
+  }
+  return (
+    buildGrokChatHistoryPathCandidates({
+      sessionId: metadata.sessionId,
+      cwd: metadata.cwd,
+      sessionsDir: metadata.sessionsDir
+    })[0] ?? undefined
   )
 }
 
 function readLastAssistantFromGrokChatHistory(
-  hookPayload: Record<string, unknown>
+  hookPayload: Record<string, unknown>,
+  grokHome?: string
 ): string | undefined {
-  const chatHistoryPath = getGrokChatHistoryPath(hookPayload)
+  const chatHistoryPath = getGrokChatHistoryPath(hookPayload, grokHome)
   if (!chatHistoryPath) {
     return undefined
   }
@@ -923,12 +1245,15 @@ export function hasPendingAgentResultText(source: AgentHookSource, body: unknown
   if (!record) {
     return false
   }
-  const directMessage =
-    record.last_assistant_message ?? record.lastAssistantMessage ?? record.message
-  if (typeof directMessage === 'string' && directMessage.trim().length > 0) {
+  if (hasExplicitLastAssistantResult(record)) {
     return false
   }
   if (source === 'copilot') {
+    // Why: Copilot Stop consumes generic `message` as its final assistant text;
+    // Grok and Antigravity use that field for status text instead.
+    if (hasNonEmptyString(record.message)) {
+      return false
+    }
     const transcriptPath = record.transcript_path ?? record.transcriptPath
     return typeof transcriptPath === 'string' && transcriptPath.trim().length > 0
   }
@@ -944,13 +1269,59 @@ export function hasPendingAgentResultText(source: AgentHookSource, body: unknown
     const transcriptPath = record.transcriptPath ?? record.transcript_path
     return typeof transcriptPath === 'string' && transcriptPath.trim().length > 0
   }
-  if (
-    source === 'grok' &&
-    isGrokEvent(record.hookEventName ?? record.hook_event_name, 'stop', 'session_end')
-  ) {
-    return getGrokChatHistoryPath(record) !== undefined
+  const pendingGrokDiscovery = preparePendingGrokResultDiscovery(source, body)
+  if (pendingGrokDiscovery) {
+    void pendingGrokDiscovery
+    return true
   }
   return false
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function hasExplicitLastAssistantResult(record: Record<string, unknown>): boolean {
+  return (
+    hasNonEmptyString(record.last_assistant_message) ||
+    hasNonEmptyString(record.lastAssistantMessage)
+  )
+}
+
+/** Start bounded discovery only for a Grok completion that still needs result text. */
+export function preparePendingGrokResultDiscovery(
+  source: AgentHookSource,
+  body: unknown
+): Promise<void> | null {
+  if (source !== 'grok') {
+    return null
+  }
+  const envelope =
+    typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : null
+  const record = parseHookBodyPayloadRecord(body)
+  if (!record || hasExplicitLastAssistantResult(record)) {
+    return null
+  }
+  const eventName =
+    envelope?.hook_event_name ??
+    envelope?.hookEventName ??
+    record.hook_event_name ??
+    record.hookEventName
+  if (!isGrokEvent(eventName, 'stop', 'session_end')) {
+    return null
+  }
+  const metadata = readGrokSessionMetadata(
+    record,
+    envelope ? readGrokHomeEnvelope(envelope) : undefined
+  )
+  if (!metadata) {
+    return null
+  }
+  // Why: the server can await this signal without moving filesystem discovery
+  // back into the synchronous hook normalization path.
+  return findGrokChatHistoryBySessionId(metadata.sessionsDir, metadata.sessionId).then(
+    () => undefined
+  )
 }
 
 function readLastAssistantFromTranscriptOnce(transcriptPath: string): string | undefined {
@@ -1004,16 +1375,12 @@ function readLastTextFromTranscriptOnce(
           completeRegion = combined.subarray(firstNewline + 1)
         }
         if (completeRegion.length > 0) {
-          const lines = completeRegion.toString('utf8').split('\n')
-          for (let i = lines.length - 1; i >= 0; i--) {
-            const line = lines[i].trim()
-            if (line.length === 0) {
-              continue
-            }
-            const extracted = extractLineText(line)
-            if (extracted !== undefined) {
-              return extracted
-            }
+          const extracted = findLastExtractedTranscriptLineText(
+            completeRegion.toString('utf8'),
+            extractLineText
+          )
+          if (extracted !== undefined) {
+            return extracted
           }
         }
         carryBytes = nextCarry
@@ -1027,22 +1394,51 @@ function readLastTextFromTranscriptOnce(
   }
 }
 
+function findLastExtractedTranscriptLineText(
+  text: string,
+  extractLineText: (line: string) => string | undefined
+): string | undefined {
+  let lineEnd = text.length
+
+  for (let index = text.length - 1; index >= -1; index--) {
+    if (index >= 0 && text.charCodeAt(index) !== 10) {
+      continue
+    }
+
+    const line = text.slice(index + 1, lineEnd).trim()
+    if (line.length > 0) {
+      const extracted = extractLineText(line)
+      if (extracted !== undefined) {
+        return extracted
+      }
+    }
+    lineEnd = index
+  }
+
+  return undefined
+}
+
 function extractClaudeToolFields(
   eventName: unknown,
   hookPayload: Record<string, unknown>
 ): ToolSnapshot {
   const update: ToolSnapshot = {}
-  if (
+  if (eventName === 'PostToolUseFailure') {
+    Object.assign(update, clearActiveToolFieldsUpdate())
+  } else if (
     eventName === 'PreToolUse' ||
     eventName === 'PostToolUse' ||
-    eventName === 'PostToolUseFailure' ||
     eventName === 'PermissionRequest'
   ) {
     const toolName = readString(hookPayload, 'tool_name')
     Object.assign(
       update,
       toolUpdate(
-        { toolName, toolInput: deriveToolInputPreview(toolName, hookPayload.tool_input) },
+        {
+          toolName,
+          toolInput: deriveToolInputPreview(toolName, hookPayload.tool_input),
+          interactivePrompt: deriveInteractivePrompt(toolName, hookPayload.tool_input, eventName)
+        },
         { hasToolInputField: hasOwnField(hookPayload, 'tool_input') }
       )
     )
@@ -1086,12 +1482,17 @@ function extractCodexToolFields(
     eventName === 'PostToolUse'
   ) {
     const toolName = readString(hookPayload, 'tool_name') ?? readString(hookPayload, 'name')
+    const rawInput = hookPayload.tool_input ?? hookPayload.input ?? hookPayload.arguments
     const toolInput =
       deriveToolInputPreview(toolName, hookPayload.tool_input) ??
       deriveToolInputPreview(toolName, hookPayload.input) ??
       deriveToolInputPreview(toolName, hookPayload.arguments)
     return toolUpdate(
-      { toolName, toolInput },
+      {
+        toolName,
+        toolInput,
+        interactivePrompt: deriveInteractivePrompt(toolName, rawInput, eventName)
+      },
       { hasToolInputField: hasAnyOwnField(hookPayload, ['tool_input', 'input', 'arguments']) }
     )
   }
@@ -1223,6 +1624,19 @@ function extractOpenCodeToolFields(
       return { lastAssistantMessage: capOpenCodeHookText(text) }
     }
   }
+  if (eventName === 'AskUserQuestion') {
+    // Why: OpenCode posts the question.asked event's `event.properties` as the
+    // hook payload (the plugin merges `hook_event_name` into it). The structured
+    // input is that object — minus the hook envelope key — or its `tool_input`
+    // when wrapped. Capture the full JSON so clients render the live card.
+    const toolInputSource = hasOwnField(hookPayload, 'tool_input')
+      ? hookPayload.tool_input
+      : stripHookEnvelopeKeys(hookPayload)
+    return {
+      hasToolUpdate: true,
+      interactivePrompt: deriveInteractivePrompt('AskUserQuestion', toolInputSource)
+    }
+  }
   return {}
 }
 
@@ -1235,12 +1649,20 @@ function extractCursorToolFields(
     eventName === 'postToolUse' ||
     eventName === 'postToolUseFailure'
   ) {
-    const toolName = readString(hookPayload, 'tool_name')
-    const toolInput = deriveToolInputPreview(toolName, hookPayload.tool_input)
-    const update: ToolSnapshot = toolUpdate(
-      { toolName, toolInput },
-      { hasToolInputField: hasOwnField(hookPayload, 'tool_input') }
-    )
+    const update: ToolSnapshot = {}
+    if (eventName === 'postToolUseFailure') {
+      Object.assign(update, clearActiveToolFieldsUpdate())
+    } else {
+      const toolName = readString(hookPayload, 'tool_name')
+      const toolInput = deriveToolInputPreview(toolName, hookPayload.tool_input)
+      Object.assign(
+        update,
+        toolUpdate(
+          { toolName, toolInput },
+          { hasToolInputField: hasOwnField(hookPayload, 'tool_input') }
+        )
+      )
+    }
     if (eventName === 'postToolUse') {
       const responseText = extractToolResponseText(hookPayload.tool_output)
       if (responseText) {
@@ -1385,10 +1807,11 @@ function extractCopilotToolFields(
   hookPayload: Record<string, unknown>
 ): ToolSnapshot {
   const update: ToolSnapshot = {}
-  if (
+  if (eventName === 'PostToolUseFailure' || eventName === 'ErrorOccurred') {
+    Object.assign(update, clearActiveToolFieldsUpdate())
+  } else if (
     eventName === 'PreToolUse' ||
     eventName === 'PostToolUse' ||
-    eventName === 'PostToolUseFailure' ||
     eventName === 'PermissionRequest'
   ) {
     const copilotToolCall = readCopilotToolCall(hookPayload)
@@ -1647,29 +2070,44 @@ function isGrokEvent(eventName: unknown, ...expected: readonly string[]): boolea
 
 function extractGrokToolFields(
   eventName: unknown,
-  hookPayload: Record<string, unknown>
+  hookPayload: Record<string, unknown>,
+  grokHome?: string
 ): ToolSnapshot {
   if (isGrokEvent(eventName, 'pre_tool_use', 'post_tool_use', 'post_tool_use_failure')) {
-    const toolName =
-      readString(hookPayload, 'toolName') ??
-      readString(hookPayload, 'tool_name') ??
-      readString(hookPayload, 'name')
-    const toolInput =
-      deriveToolInputPreview(toolName, hookPayload.toolInput) ??
-      deriveToolInputPreview(toolName, hookPayload.tool_input) ??
-      deriveToolInputPreview(toolName, hookPayload.input) ??
-      deriveToolInputPreview(toolName, hookPayload.arguments)
-    const update: ToolSnapshot = toolUpdate(
-      { toolName, toolInput },
-      {
-        hasToolInputField: hasAnyOwnField(hookPayload, [
-          'toolInput',
-          'tool_input',
-          'input',
-          'arguments'
-        ])
-      }
-    )
+    const update: ToolSnapshot = {}
+    if (isGrokEvent(eventName, 'post_tool_use_failure')) {
+      Object.assign(update, clearActiveToolFieldsUpdate())
+    } else {
+      const toolName =
+        readString(hookPayload, 'toolName') ??
+        readString(hookPayload, 'tool_name') ??
+        readString(hookPayload, 'name')
+      const rawInput =
+        hookPayload.toolInput ??
+        hookPayload.tool_input ??
+        hookPayload.input ??
+        hookPayload.arguments
+      const toolInput =
+        deriveToolInputPreview(toolName, rawInput) ?? deriveFallbackToolInputPreview(rawInput)
+      // Why: Grok's ask_user_question is auto-allowed and arrives as PreToolUse
+      // (not PermissionRequest). Capture the full question payload so the live
+      // card path can render options instead of only a waiting Notification.
+      const interactivePrompt = deriveInteractivePrompt(toolName, rawInput, eventName)
+      Object.assign(
+        update,
+        toolUpdate(
+          { toolName, toolInput, interactivePrompt },
+          {
+            hasToolInputField: hasAnyOwnField(hookPayload, [
+              'toolInput',
+              'tool_input',
+              'input',
+              'arguments'
+            ])
+          }
+        )
+      )
+    }
     if (isGrokEvent(eventName, 'post_tool_use', 'post_tool_use_failure')) {
       const responseText =
         extractToolResponseText(hookPayload.toolResponse) ??
@@ -1684,7 +2122,7 @@ function extractGrokToolFields(
     }
     return update
   }
-  if (isGrokEvent(eventName, 'stop', 'session_end')) {
+  if (isGrokEvent(eventName, 'stop', 'session_end', 'stop_failure')) {
     const direct =
       readString(hookPayload, 'lastAssistantMessage') ??
       readString(hookPayload, 'last_assistant_message')
@@ -1697,7 +2135,7 @@ function extractGrokToolFields(
     if (fromTranscript) {
       return { lastAssistantMessage: fromTranscript }
     }
-    const fromChatHistory = readLastAssistantFromGrokChatHistory(hookPayload)
+    const fromChatHistory = readLastAssistantFromGrokChatHistory(hookPayload, grokHome)
     if (fromChatHistory) {
       return { lastAssistantMessage: fromChatHistory }
     }
@@ -1786,6 +2224,28 @@ function isGrokPermissionNotification(message: string | undefined): boolean {
   )
 }
 
+function getGrokNotificationType(hookPayload: Record<string, unknown>): string | undefined {
+  return (
+    readString(hookPayload, 'notificationType') ??
+    readString(hookPayload, 'notification_type') ??
+    readString(hookPayload, 'type')
+  )
+}
+
+function isGrokRoutinePermissionPromptNotification(
+  notificationType: string | undefined,
+  message: string | undefined,
+  level: string | undefined
+): boolean {
+  // Why: Grok emits this info notification before each tool even under
+  // bypassPermissions; PreToolUse already captures progress without paging users.
+  return (
+    isGrokEvent(notificationType, 'permission_prompt') &&
+    message?.trim().toLowerCase() === 'tool permission requested' &&
+    (!level || level.trim().toLowerCase() === 'info')
+  )
+}
+
 function isGrokIdleNotification(message: string | undefined): boolean {
   if (!message) {
     return false
@@ -1804,6 +2264,9 @@ function isNewTurnEvent(source: AgentHookSource, eventName: unknown): boolean {
   // typecheck here instead of silently falling through to `false`.
   switch (source) {
     case 'claude':
+    // Why: Kimi Code emits Claude-compatible hook events, so UserPromptSubmit
+    // is its new-turn boundary too.
+    case 'kimi':
       return eventName === 'UserPromptSubmit'
     case 'codex':
       return eventName === 'SessionStart' || eventName === 'UserPromptSubmit'
@@ -1814,6 +2277,7 @@ function isNewTurnEvent(source: AgentHookSource, eventName: unknown): boolean {
     case 'amp':
       return eventName === 'agent.start'
     case 'opencode':
+    case 'mimo-code':
       return false
     case 'cursor':
       return eventName === 'beforeSubmitPrompt' || eventName === 'sessionStart'
@@ -1866,9 +2330,17 @@ function hasExplicitUserPrompt(
     return true
   }
   if (extractedPrompt.source === 'role_user_text') {
-    return source === 'opencode' && eventName === 'MessagePart'
+    return (source === 'opencode' || source === 'mimo-code') && eventName === 'MessagePart'
   }
   if (extractedPrompt.text.length === 0) {
+    return false
+  }
+  // Why: harness-injected machinery turns are not proof of a user submit —
+  // they must not count for prompt-sent telemetry or permission stickiness.
+  // Match only known harness tags: a real prompt starting with a custom
+  // `<my-element>` is an explicit user turn and must survive interrupt recovery
+  // (a false "not explicit" leaves the agent visibly done after Ctrl+C).
+  if (isKnownHarnessInjectedUserTurnText(extractedPrompt.text)) {
     return false
   }
   // Why: bare `message` fields often contain permission or status copy. They
@@ -1889,12 +2361,15 @@ function hasExplicitUserPrompt(
 function extractToolFields(
   source: AgentHookSource,
   eventName: unknown,
-  hookPayload: Record<string, unknown>
+  hookPayload: Record<string, unknown>,
+  options?: { grokHome?: string }
 ): ToolSnapshot {
   // Why: exhaustive switch so adding a source to AgentHookSource fails
   // typecheck here instead of silently routing through OpenCode's extractor.
   switch (source) {
     case 'claude':
+    // Why: Kimi Code uses Claude's tool_name/tool_input payload fields verbatim.
+    case 'kimi':
       return extractClaudeToolFields(eventName, hookPayload)
     case 'codex':
       return extractCodexToolFields(eventName, hookPayload)
@@ -1905,6 +2380,7 @@ function extractToolFields(
     case 'amp':
       return extractAmpToolFields(eventName, hookPayload)
     case 'opencode':
+    case 'mimo-code':
       return extractOpenCodeToolFields(eventName, hookPayload)
     case 'cursor':
       return extractCursorToolFields(eventName, hookPayload)
@@ -1916,7 +2392,7 @@ function extractToolFields(
     case 'command-code':
       return extractCommandCodeToolFields(eventName, hookPayload)
     case 'grok':
-      return extractGrokToolFields(eventName, hookPayload)
+      return extractGrokToolFields(eventName, hookPayload, options?.grokHome)
     case 'copilot':
       return extractCopilotToolFields(normalizeCopilotEventName(eventName), hookPayload)
     case 'hermes':
@@ -1926,6 +2402,179 @@ function extractToolFields(
   }
 }
 
+function getOrCreateClaudeSubagentRoster(
+  state: HookListenerState,
+  paneKey: string
+): ClaudeSubagentRoster {
+  let roster = state.claudeSubagentRosterByPaneKey.get(paneKey)
+  if (!roster) {
+    roster = new Map()
+    state.claudeSubagentRosterByPaneKey.set(paneKey, roster)
+  }
+  return roster
+}
+
+/** SubagentStart/SubagentStop/TeammateIdle don't map to a pane state by
+ *  themselves; they update the roster and re-emit the lead's last known state
+ *  with the fresh child list so the sidebar reflects spawn/finish immediately
+ *  (a background child can outlive the lead turn by minutes with no other
+ *  hook traffic). */
+function normalizeClaudeSubagentLifecycleEvent(
+  state: HookListenerState,
+  eventName: 'SubagentStart' | 'SubagentStop' | 'TeammateIdle',
+  paneKey: string,
+  hookPayload: Record<string, unknown>
+): ParsedAgentStatusPayload | null {
+  const roster = getOrCreateClaudeSubagentRoster(state, paneKey)
+  if (eventName === 'TeammateIdle') {
+    const teammateName = readString(hookPayload, 'teammate_name')
+    if (!teammateName) {
+      return null
+    }
+    // Why: idle means not working, and only working children keep a row. This
+    // is the fallback finish signal for a named agent whose SubagentStop was
+    // lost — its background_tasks entry never stops reading "running".
+    removeClaudeTeammateByName(roster, teammateName)
+    clearClaudePendingWaitForAgent(state, paneKey, (waitingAgentId) =>
+      claudeTeammateIdMatchesName(waitingAgentId, teammateName)
+    )
+  } else {
+    const agentId = readString(hookPayload, 'agent_id')
+    if (!agentId) {
+      return null
+    }
+    if (eventName === 'SubagentStart') {
+      upsertWorkingClaudeSubagent(
+        roster,
+        agentId,
+        { agentType: readString(hookPayload, 'agent_type') },
+        Date.now()
+      )
+    } else {
+      // Why: a finished child (one-shot, workflow lane, or named teammate)
+      // leaves the sidebar at once. SubagentStop is the reliable finish
+      // signal even for teammate-shaped ids — their background_tasks entries
+      // stay "running" forever — and a resumed teammate re-earns its row.
+      finishClaudeSubagent(roster, agentId)
+      // Why: a blocked child that dies (killed, errored) without another tool
+      // event would otherwise pin its permission/question wait on the pane
+      // forever — nothing else references that agent again.
+      clearClaudePendingWaitForAgent(state, paneKey, (waitingAgentId) => waitingAgentId === agentId)
+    }
+  }
+  return buildClaudeChildDrivenStatusPayload(state, eventName, paneKey, hookPayload)
+}
+
+/** Sync the Claude lead-turn record when the SERVER infers an interrupt
+ *  outside the hook stream (Ctrl+C with a missed Stop hook). Without this, a
+ *  later child lifecycle event would re-emit the stale pre-interrupt lead
+ *  state and resurrect a cancelled pane. */
+export function markClaudeLeadTurnInterrupted(state: HookListenerState, paneKey: string): void {
+  state.claudeLeadStateByPaneKey.set(paneKey, { state: 'done', interrupted: true })
+}
+
+/** Rebuild a pane's working roster from a persisted status snapshot. Live
+ *  activity confirms a seed after restart; a complete task inventory may reap
+ *  an unconfirmed seed whose finish hook arrived while Orca was offline. */
+export function seedClaudeSubagentRosterFromSnapshots(
+  state: HookListenerState,
+  paneKey: string,
+  snapshots: readonly AgentSubagentSnapshot[]
+): void {
+  if (snapshots.length === 0 || state.claudeSubagentRosterByPaneKey.has(paneKey)) {
+    return
+  }
+  const roster = getOrCreateClaudeSubagentRoster(state, paneKey)
+  for (const snapshot of snapshots) {
+    // Why: the roster only tracks working children now. A persisted idle
+    // snapshot (from a build that kept idle rows) is a finished child — drop
+    // it so restart doesn't resurrect the stale pile this fix removes.
+    if (snapshot.state !== 'working') {
+      continue
+    }
+    roster.set(snapshot.id, {
+      startedAt: snapshot.startedAt,
+      agentType: snapshot.agentType,
+      description: snapshot.description,
+      // Why: the seed can be a phantom (child finished while Orca was down,
+      // its SubagentStop lost). Let a PRESENT background_tasks list that
+      // omits the id remove it instead of gating the pane 'working' forever.
+      backgroundTasksAuthoritative: true
+    })
+  }
+}
+
+/** Drop a child-owned waiting state when that child stops/idles, restoring
+ *  the lead state the wait displaced. Without a stash (the wait was the
+ *  pane's first observed lead event) fall back to 'working' and let the next
+ *  lead event resolve it — a transient spinner beats a permanently stuck
+ *  card. */
+function clearClaudePendingWaitForAgent(
+  state: HookListenerState,
+  paneKey: string,
+  ownsWait: (waitingAgentId: string) => boolean
+): void {
+  const lead = state.claudeLeadStateByPaneKey.get(paneKey)
+  if (lead?.state !== 'waiting' || !lead.waitingAgentId || !ownsWait(lead.waitingAgentId)) {
+    return
+  }
+  state.claudeLeadStateByPaneKey.set(paneKey, lead.stateBeforeWait ?? { state: 'working' })
+}
+
+/** Clear an AskUserQuestion wait after the user's answer was typed into the
+ *  terminal. Answering emits no hook event, so the caller infers it from the
+ *  submit keystroke. Restores the stashed pre-wait lead state (child-induced
+ *  question) or falls back to 'working' (lead question), and drops the cached
+ *  question card so later child-driven refreshes cannot re-emit the stale
+ *  wait. Returns the pane state to emit, gated up to 'working' while children
+ *  still run. */
+export function clearClaudeAnsweredQuestionWait(
+  state: HookListenerState,
+  paneKey: string
+): Pick<ClaudeLeadTurnState, 'state' | 'interrupted'> {
+  const lead = state.claudeLeadStateByPaneKey.get(paneKey)
+  const restored =
+    lead?.state === 'waiting'
+      ? (lead.stateBeforeWait ?? { state: 'working' as const })
+      : { state: 'working' as const }
+  state.claudeLeadStateByPaneKey.set(paneKey, { ...restored })
+  const previousTool = state.lastToolByPaneKey.get(paneKey)
+  state.lastToolByPaneKey.set(
+    paneKey,
+    previousTool?.lastAssistantMessage
+      ? { lastAssistantMessage: previousTool.lastAssistantMessage }
+      : {}
+  )
+  const roster = state.claudeSubagentRosterByPaneKey.get(paneKey)
+  return restored.state === 'done' && claudeRosterHasWorkingSubagent(roster)
+    ? { state: 'working' }
+    : restored
+}
+
+/** Emit a pane status refresh driven by child activity (lifecycle events and
+ *  child-origin tool events): the lead's cached state is re-emitted — gated up
+ *  to 'working' while a child works — without touching the lead's tool/prompt
+ *  caches, so a live AskUserQuestion card or permission wait survives child
+ *  churn. */
+function buildClaudeChildDrivenStatusPayload(
+  state: HookListenerState,
+  eventName: unknown,
+  paneKey: string,
+  hookPayload: Record<string, unknown>
+): ParsedAgentStatusPayload | null {
+  // Why: default 'working' — a spawn is proof of activity even before the
+  // lead's first state-bearing event (e.g. Orca restarted mid-session).
+  const lead = state.claudeLeadStateByPaneKey.get(paneKey)
+  const leadState = lead?.state ?? 'working'
+  const roster = state.claudeSubagentRosterByPaneKey.get(paneKey)
+  return buildClaudeStatusPayload(state, eventName, '', paneKey, hookPayload, {
+    stateName:
+      leadState === 'done' && claudeRosterHasWorkingSubagent(roster) ? 'working' : leadState,
+    updateToolSnapshot: false,
+    interrupted: lead?.interrupted
+  })
+}
+
 function normalizeClaudeEvent(
   state: HookListenerState,
   eventName: unknown,
@@ -1933,13 +2582,29 @@ function normalizeClaudeEvent(
   paneKey: string,
   hookPayload: Record<string, unknown>
 ): ParsedAgentStatusPayload | null {
+  if (
+    eventName === 'SubagentStart' ||
+    eventName === 'SubagentStop' ||
+    eventName === 'TeammateIdle'
+  ) {
+    return normalizeClaudeSubagentLifecycleEvent(state, eventName, paneKey, hookPayload)
+  }
+
+  // Why: Claude's AskUserQuestion tool is auto-allowed, so it emits PreToolUse
+  // (not PermissionRequest) while blocked on a human answer — Claude posts a
+  // Notification instead of PermissionRequest, and Orca does not register the
+  // Notification hook. Treat that PreToolUse as waiting so the sidebar shows the
+  // amber attention state instead of a working spinner that decays to grey while
+  // the question sits unanswered. Mirrors normalizeKimiEvent's handling.
+  const isAskUserQuestion =
+    eventName === 'PreToolUse' && isAskUserQuestionTool(readString(hookPayload, 'tool_name'))
   const stateName =
     eventName === 'UserPromptSubmit' ||
-    eventName === 'PreToolUse' ||
     eventName === 'PostToolUse' ||
-    eventName === 'PostToolUseFailure'
+    eventName === 'PostToolUseFailure' ||
+    (eventName === 'PreToolUse' && !isAskUserQuestion)
       ? 'working'
-      : eventName === 'PermissionRequest'
+      : eventName === 'PermissionRequest' || isAskUserQuestion
         ? 'waiting'
         : eventName === 'Stop' || eventName === 'StopFailure'
           ? 'done'
@@ -1949,29 +2614,158 @@ function normalizeClaudeEvent(
     return null
   }
 
-  const snapshot = resolveToolState(
-    state,
-    paneKey,
-    extractToolFields('claude', eventName, hookPayload),
-    { resetOnNewTurn: isNewTurnEvent('claude', eventName) }
-  )
+  const eventAgentId = readString(hookPayload, 'agent_id')
+  // Why: hook events originating inside a subagent/teammate carry `agent_id`;
+  // the lead session's own events don't. Subagent tool activity keeps that
+  // child's row live but must not be mistaken for the lead's turn state, and
+  // must not overwrite the lead's tool/prompt caches (a live AskUserQuestion
+  // card would vanish when a background child ran its next tool). Two
+  // exceptions take the full path below: waiting-inducing events (a child's
+  // PermissionRequest/AskUserQuestion needs the human's attention on this
+  // pane), and the blocked child's own next tool event (approval granted —
+  // the wait must clear exactly as it does for the lead).
+  const isWaitingInducing = stateName === 'waiting'
+  const subagentOriginId =
+    !isWaitingInducing &&
+    (eventName === 'PreToolUse' ||
+      eventName === 'PostToolUse' ||
+      eventName === 'PostToolUseFailure')
+      ? eventAgentId
+      : undefined
+  if (eventAgentId && (subagentOriginId || isWaitingInducing)) {
+    upsertWorkingClaudeSubagent(
+      getOrCreateClaudeSubagentRoster(state, paneKey),
+      eventAgentId,
+      { agentType: readString(hookPayload, 'agent_type') },
+      Date.now()
+    )
+  }
+  if (subagentOriginId) {
+    const lead = state.claudeLeadStateByPaneKey.get(paneKey)
+    if (lead?.state !== 'waiting' || lead.waitingAgentId !== subagentOriginId) {
+      return buildClaudeChildDrivenStatusPayload(state, eventName, paneKey, hookPayload)
+    }
+    // Why: approval granted — update the tool snapshot exactly as the lead's
+    // own next tool event would (dropping the pending card), but restore the
+    // lead state the wait displaced instead of adopting this child event as
+    // the lead's 'working': the lead may already be done, and the done-gate
+    // never upgrades working back to done once the roster drains.
+    const restored = lead.stateBeforeWait ?? { state: 'working' as const }
+    state.claudeLeadStateByPaneKey.set(paneKey, restored)
+    const roster = state.claudeSubagentRosterByPaneKey.get(paneKey)
+    return buildClaudeStatusPayload(state, eventName, promptText, paneKey, hookPayload, {
+      stateName:
+        restored.state === 'done' && claudeRosterHasWorkingSubagent(roster)
+          ? 'working'
+          : restored.state,
+      updateToolSnapshot: true,
+      interrupted: restored.interrupted
+    })
+  }
 
+  // Why: lead events never carry agent_id, so a known child's id on a
+  // turn-boundary event (a CLI that stops converting child Stops to
+  // SubagentStop) must not retire or resurrect the pane as if the lead
+  // spoke — re-emit it as child activity instead.
+  if (
+    eventAgentId &&
+    !isWaitingInducing &&
+    state.claudeSubagentRosterByPaneKey.get(paneKey)?.has(eventAgentId)
+  ) {
+    return buildClaudeChildDrivenStatusPayload(state, eventName, paneKey, hookPayload)
+  }
+
+  if (eventName === 'Stop' || eventName === 'StopFailure') {
+    // Why: background_tasks is only trusted where unambiguous (empty list,
+    // id-exact matches, unmatched running one-shot subagents) — see
+    // foldClaudeBackgroundTasksIntoRoster. The lifecycle events own teammate
+    // state; teammates report "running" here even while idle. Older Claude
+    // builds without the field keep the incrementally tracked roster.
+    const backgroundTasks = readClaudeBackgroundAgentTasks(hookPayload)
+    if (backgroundTasks.present) {
+      foldClaudeBackgroundTasksIntoRoster(
+        getOrCreateClaudeSubagentRoster(state, paneKey),
+        backgroundTasks.tasks,
+        Date.now(),
+        { inventoryComplete: !backgroundTasks.truncated }
+      )
+    }
+  }
   const interrupted =
     eventName === 'Stop' && hookPayload['is_interrupt'] === true ? true : undefined
+  // Why: a child-induced wait displaces the lead's own state; stash it so
+  // clearing the wait restores reality (the lead may already be done). A
+  // second child wait carries the ORIGINAL stash forward, not the
+  // intermediate waiting state.
+  const previousLead = state.claudeLeadStateByPaneKey.get(paneKey)
+  const stateBeforeWait =
+    isWaitingInducing && eventAgentId && previousLead
+      ? previousLead.state === 'waiting'
+        ? previousLead.stateBeforeWait
+        : {
+            state: previousLead.state,
+            ...(previousLead.interrupted ? { interrupted: true as const } : {})
+          }
+      : undefined
+  state.claudeLeadStateByPaneKey.set(paneKey, {
+    state: stateName,
+    ...(interrupted ? { interrupted } : {}),
+    ...(isWaitingInducing && eventAgentId ? { waitingAgentId: eventAgentId } : {}),
+    ...(stateBeforeWait ? { stateBeforeWait } : {})
+  })
 
-  return parseAgentStatusPayload(
-    JSON.stringify({
-      state: stateName,
-      prompt: resolvePrompt(state, paneKey, promptText, {
+  // Why: the lead ending its turn is not "done" while spawned subagents or
+  // teammates are still running — that reads as a finished ✅ in the sidebar
+  // while a background review loop is mid-flight. Claude wakes the lead when
+  // a child finishes, so a later Stop with an empty roster resolves to done.
+  const roster = state.claudeSubagentRosterByPaneKey.get(paneKey)
+  const effectiveState =
+    stateName === 'done' && claudeRosterHasWorkingSubagent(roster) ? 'working' : stateName
+
+  return buildClaudeStatusPayload(state, eventName, promptText, paneKey, hookPayload, {
+    stateName: effectiveState,
+    updateToolSnapshot: true,
+    interrupted
+  })
+}
+
+function buildClaudeStatusPayload(
+  state: HookListenerState,
+  eventName: unknown,
+  promptText: string,
+  paneKey: string,
+  hookPayload: Record<string, unknown>,
+  options: { stateName: AgentStatusState; updateToolSnapshot: boolean; interrupted?: boolean }
+): ParsedAgentStatusPayload | null {
+  // Why: child-driven refreshes are roster bookkeeping, not lead tool
+  // activity. Read the cached tool snapshot without merging so they can't
+  // clear a live AskUserQuestion card or clobber the in-flight tool preview.
+  const snapshot = options.updateToolSnapshot
+    ? resolveToolState(state, paneKey, extractToolFields('claude', eventName, hookPayload), {
         resetOnNewTurn: isNewTurnEvent('claude', eventName)
-      }),
-      agentType: 'claude',
-      toolName: snapshot.toolName,
-      toolInput: snapshot.toolInput,
-      lastAssistantMessage: snapshot.lastAssistantMessage,
-      interrupted
-    })
-  )
+      })
+    : (state.lastToolByPaneKey.get(paneKey) ?? {})
+
+  // Why: normalizeAgentStatusPayload validates the object directly — the
+  // JSON stringify/parse round trip the other normalizers use is pure
+  // overhead on this hot per-hook-event path. The normalizer clamps
+  // `interrupted` to done-state payloads, so a gated 'working' emit drops it
+  // while claudeLeadStateByPaneKey preserves it for the eventual done.
+  return normalizeAgentStatusPayload({
+    state: options.stateName,
+    // Why: only lead-origin events (updateToolSnapshot) may reset the prompt
+    // cache; a child-driven refresh must not blank the lead's prompt label.
+    prompt: resolvePrompt(state, paneKey, promptText, {
+      resetOnNewTurn: options.updateToolSnapshot && isNewTurnEvent('claude', eventName)
+    }),
+    agentType: 'claude',
+    toolName: snapshot.toolName,
+    toolInput: snapshot.toolInput,
+    interactivePrompt: snapshot.interactivePrompt,
+    lastAssistantMessage: snapshot.lastAssistantMessage,
+    interrupted: options.interrupted,
+    subagents: claudeRosterToSnapshots(state.claudeSubagentRosterByPaneKey.get(paneKey))
+  })
 }
 
 // Why: Devin uses Claude-compatible hook payload shapes but has its own
@@ -2028,6 +2822,71 @@ function normalizeDevinEvent(
       agentType: 'devin',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
+      lastAssistantMessage: snapshot.lastAssistantMessage,
+      interrupted
+    })
+  )
+}
+
+// Why: Kimi's AskUserQuestion tool is auto-allowed, so it emits PreToolUse
+// instead of PermissionRequest while blocked on a human answer. Treat it as a
+// waiting state so the UI shows the attention icon instead of the working spinner.
+function isKimiUserInputTool(toolName: string | undefined): boolean {
+  return toolName?.replaceAll(/[^a-z0-9]/gi, '').toLowerCase() === 'askuserquestion'
+}
+
+// Why: Kimi Code emits Claude-compatible hook payloads and reuses Claude's
+// lifecycle event names (UserPromptSubmit/PreToolUse/Stop/...). Normalize them
+// into Orca's shared status states while attributing the status to Kimi so the
+// sidebar shows the Kimi icon and label instead of falling back to Claude.
+function normalizeKimiEvent(
+  state: HookListenerState,
+  eventName: unknown,
+  promptText: string,
+  paneKey: string,
+  hookPayload: Record<string, unknown>
+): ParsedAgentStatusPayload | null {
+  const toolName = readString(hookPayload, 'tool_name')
+  const isUserInputTool = isKimiUserInputTool(toolName)
+
+  let stateName: 'working' | 'waiting' | 'done' | null = null
+  if (
+    eventName === 'UserPromptSubmit' ||
+    eventName === 'PostToolUse' ||
+    eventName === 'PostToolUseFailure' ||
+    (eventName === 'PreToolUse' && !isUserInputTool)
+  ) {
+    stateName = 'working'
+  } else if (eventName === 'PermissionRequest' || (eventName === 'PreToolUse' && isUserInputTool)) {
+    stateName = 'waiting'
+  } else if (eventName === 'Stop' || eventName === 'StopFailure') {
+    stateName = 'done'
+  }
+
+  if (!stateName) {
+    return null
+  }
+
+  const snapshot = resolveToolState(
+    state,
+    paneKey,
+    extractToolFields('kimi', eventName, hookPayload),
+    { resetOnNewTurn: isNewTurnEvent('kimi', eventName) }
+  )
+
+  const interrupted =
+    eventName === 'Stop' && hookPayload['is_interrupt'] === true ? true : undefined
+
+  return parseAgentStatusPayload(
+    JSON.stringify({
+      state: stateName,
+      prompt: resolvePrompt(state, paneKey, promptText, {
+        resetOnNewTurn: isNewTurnEvent('kimi', eventName)
+      }),
+      agentType: 'kimi',
+      toolName: snapshot.toolName,
+      toolInput: snapshot.toolInput,
       lastAssistantMessage: snapshot.lastAssistantMessage,
       interrupted
     })
@@ -2074,6 +2933,7 @@ function normalizeGeminiEvent(
       agentType: 'gemini',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2149,6 +3009,7 @@ function normalizeAntigravityEvent(
       agentType: 'antigravity',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2231,6 +3092,7 @@ function normalizeAmpEvent(
       agentType: 'amp',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage,
       interrupted
     })
@@ -2368,12 +3230,14 @@ function normalizeCodexEvent(
       agentType: 'codex',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
 }
 
-function normalizeOpenCodeEvent(
+function normalizeOpenCodeFamilyEvent(
+  source: 'opencode' | 'mimo-code',
   state: HookListenerState,
   eventName: unknown,
   promptText: string,
@@ -2396,19 +3260,20 @@ function normalizeOpenCodeEvent(
   const snapshot = resolveToolState(
     state,
     paneKey,
-    extractToolFields('opencode', eventName, hookPayload),
-    { resetOnNewTurn: isNewTurnEvent('opencode', eventName) }
+    extractToolFields(source, eventName, hookPayload),
+    { resetOnNewTurn: isNewTurnEvent(source, eventName) }
   )
 
   return parseAgentStatusPayload(
     JSON.stringify({
       state: stateName,
       prompt: resolvePrompt(state, paneKey, promptText, {
-        resetOnNewTurn: isNewTurnEvent('opencode', eventName)
+        resetOnNewTurn: isNewTurnEvent(source, eventName)
       }),
-      agentType: 'opencode',
+      agentType: source,
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2471,6 +3336,7 @@ function normalizeCursorEvent(
       agentType: 'cursor',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage,
       interrupted
     })
@@ -2535,6 +3401,7 @@ function normalizeCopilotEvent(
       agentType: 'copilot',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2548,6 +3415,13 @@ function normalizePiCompatibleEvent(
   paneKey: string,
   hookPayload: Record<string, unknown>
 ): ParsedAgentStatusPayload | null {
+  if (agentType === 'pi' && eventName === 'session_start') {
+    // Why: Pi emits session_start when the TUI opens or resumes; discard stale
+    // turn details without creating a visible working row before user activity.
+    clearPaneTurnCacheState(state, paneKey)
+    return null
+  }
+
   const stateName =
     eventName === 'before_agent_start' ||
     eventName === 'agent_start' ||
@@ -2556,7 +3430,7 @@ function normalizePiCompatibleEvent(
     eventName === 'tool_execution_end' ||
     eventName === 'message_end'
       ? 'working'
-      : eventName === 'agent_end' || eventName === 'session_shutdown'
+      : eventName === 'agent_end'
         ? 'done'
         : null
 
@@ -2580,6 +3454,7 @@ function normalizePiCompatibleEvent(
       agentType,
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2651,6 +3526,7 @@ function normalizeDroidEvent(
       agentType: 'droid',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2689,6 +3565,7 @@ function normalizeCommandCodeEvent(
       agentType: 'command-code',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2699,7 +3576,8 @@ function normalizeGrokEvent(
   eventName: unknown,
   promptText: string,
   paneKey: string,
-  hookPayload: Record<string, unknown>
+  hookPayload: Record<string, unknown>,
+  grokHome?: string
 ): ParsedAgentStatusPayload | null {
   if (isGrokEvent(eventName, 'session_start')) {
     // Why: Grok emits SessionStart when the TUI opens/resumes. It should reset
@@ -2710,19 +3588,37 @@ function normalizeGrokEvent(
   }
 
   const notificationMessage = readString(hookPayload, 'message')
+  const notificationType = getGrokNotificationType(hookPayload)
+  const notificationLevel = readString(hookPayload, 'level')
+  const preToolName =
+    readString(hookPayload, 'toolName') ??
+    readString(hookPayload, 'tool_name') ??
+    readString(hookPayload, 'name')
+  // Why: Grok's ask_user_question is auto-allowed, so it emits PreToolUse while
+  // blocked on a human answer (same shape as Kimi). Map that to waiting so the
+  // sidebar attention state matches Claude PermissionRequest UX.
+  const isUserInputPreTool =
+    isGrokEvent(eventName, 'pre_tool_use') && isAskUserQuestionTool(preToolName)
+
   let stateName: 'working' | 'waiting' | 'done' | null = null
   if (
-    isGrokEvent(
-      eventName,
-      'user_prompt_submit',
-      'pre_tool_use',
-      'post_tool_use',
-      'post_tool_use_failure'
-    )
+    isGrokEvent(eventName, 'user_prompt_submit', 'post_tool_use', 'post_tool_use_failure') ||
+    (isGrokEvent(eventName, 'pre_tool_use') && !isUserInputPreTool)
   ) {
     stateName = 'working'
-  } else if (isGrokEvent(eventName, 'stop', 'session_end')) {
+  } else if (isUserInputPreTool) {
+    stateName = 'waiting'
+  } else if (isGrokEvent(eventName, 'stop', 'session_end', 'stop_failure')) {
     stateName = 'done'
+  } else if (
+    isGrokEvent(eventName, 'notification') &&
+    isGrokRoutinePermissionPromptNotification(
+      notificationType,
+      notificationMessage,
+      notificationLevel
+    )
+  ) {
+    return null
   } else if (
     isGrokEvent(eventName, 'notification') &&
     isGrokPermissionNotification(notificationMessage)
@@ -2741,7 +3637,7 @@ function normalizeGrokEvent(
   const snapshot = resolveToolState(
     state,
     paneKey,
-    extractToolFields('grok', eventName, hookPayload),
+    extractToolFields('grok', eventName, hookPayload, { grokHome }),
     { resetOnNewTurn: isNewTurnEvent('grok', eventName) }
   )
 
@@ -2760,6 +3656,7 @@ function normalizeGrokEvent(
       agentType: 'grok',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2808,6 +3705,7 @@ function normalizeHermesEvent(
       agentType: 'hermes',
       toolName: snapshot.toolName,
       toolInput: snapshot.toolInput,
+      interactivePrompt: snapshot.interactivePrompt,
       lastAssistantMessage: snapshot.lastAssistantMessage
     })
   )
@@ -2867,6 +3765,7 @@ export function normalizeHookPayload(
     return null
   }
   const worktreeId = readStringField(record, 'worktreeId')
+  const launchToken = readStringField(record, 'launchToken')
 
   const hookPayloadRecord = hookPayload as Record<string, unknown>
   let promptInteractionKey: string | undefined
@@ -2906,15 +3805,24 @@ export function normalizeHookPayload(
       payload = normalizeAmpEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
       break
     case 'opencode':
+    case 'mimo-code':
       if (extractedPrompt.source === 'role_user_text') {
         const messageId = readFirstString(hookPayloadRecord, [
           'messageID',
           'messageId',
           'message_id'
         ])
-        promptInteractionKey = messageId ? `opencode-message-${messageId}` : undefined
+        const prefix = source === 'mimo-code' ? 'mimo-code-message' : 'opencode-message'
+        promptInteractionKey = messageId ? `${prefix}-${messageId}` : undefined
       }
-      payload = normalizeOpenCodeEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
+      payload = normalizeOpenCodeFamilyEvent(
+        source,
+        state,
+        eventName,
+        promptText,
+        paneKey,
+        hookPayloadRecord
+      )
       break
     case 'cursor':
       payload = normalizeCursorEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
@@ -2963,7 +3871,14 @@ export function normalizeHookPayload(
       )
       break
     case 'grok':
-      payload = normalizeGrokEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
+      payload = normalizeGrokEvent(
+        state,
+        eventName,
+        promptText,
+        paneKey,
+        hookPayloadRecord,
+        readGrokHomeEnvelope(record)
+      )
       break
     case 'copilot':
       payload = normalizeCopilotEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
@@ -2974,6 +3889,9 @@ export function normalizeHookPayload(
     case 'devin':
       payload = normalizeDevinEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
       break
+    case 'kimi':
+      payload = normalizeKimiEvent(state, eventName, promptText, paneKey, hookPayloadRecord)
+      break
   }
 
   // Why: connectionId stays null at the listener layer. The local server keeps
@@ -2981,9 +3899,20 @@ export function normalizeHookPayload(
   // stamps the real value from `mux` identity on receive. See
   // docs/design/agent-status-over-ssh.md §5.
   const providerSession = extractAgentProviderSession(source, hookPayloadRecord)
-  return payload
+  const providerSessionOnly =
+    source === 'pi' && eventName === 'session_start' && providerSession !== null
+  // Why: session_start establishes resume identity while Pi is idle. Carry a
+  // valid placeholder through the status-shaped transport; receivers discard
+  // it when providerSessionOnly is set, so no working/done row is fabricated.
+  const transportPayload =
+    payload ??
+    (providerSessionOnly
+      ? normalizeAgentStatusPayload({ state: 'done', prompt: '', agentType: 'pi' })
+      : null)
+  return transportPayload
     ? {
         paneKey,
+        launchToken,
         tabId,
         worktreeId,
         connectionId: null,
@@ -3005,7 +3934,8 @@ export function normalizeHookPayload(
         toolAgentId: readFirstString(hookPayloadRecord, ['agent_id', 'agentId']),
         toolAgentType: readString(hookPayloadRecord, 'agent_type'),
         ...(providerSession ? { providerSession } : {}),
-        payload
+        ...(providerSessionOnly ? { providerSessionOnly: true } : {}),
+        payload: transportPayload
       }
     : null
 }
@@ -3019,6 +3949,7 @@ export const HOOK_SOURCE_BY_PATHNAME: Readonly<Record<string, AgentHookSource>> 
   '/hook/antigravity': 'antigravity',
   '/hook/amp': 'amp',
   '/hook/opencode': 'opencode',
+  '/hook/mimo-code': 'mimo-code',
   '/hook/cursor': 'cursor',
   '/hook/pi': 'pi',
   '/hook/omp': 'omp',
@@ -3027,7 +3958,8 @@ export const HOOK_SOURCE_BY_PATHNAME: Readonly<Record<string, AgentHookSource>> 
   '/hook/grok': 'grok',
   '/hook/copilot': 'copilot',
   '/hook/hermes': 'hermes',
-  '/hook/devin': 'devin'
+  '/hook/devin': 'devin',
+  '/hook/kimi': 'kimi'
 })
 
 export function resolveHookSource(pathname: string): AgentHookSource | null {

@@ -32,12 +32,15 @@ export type MessageRow = {
   sequence: number
   created_at: string
   delivered_at: string | null
+  sender_pane_key: string | null
 }
 
 export type TaskRow = {
   id: string
   parent_id: string | null
   created_by_terminal_handle: string | null
+  task_title: string | null
+  display_name: string | null
   spec: string
   status: TaskStatus
   deps: string
@@ -50,6 +53,7 @@ export type DispatchContextRow = {
   id: string
   task_id: string
   assignee_handle: string | null
+  assignee_pane_key: string | null
   status: DispatchStatus
   failure_count: number
   last_failure: string | null
