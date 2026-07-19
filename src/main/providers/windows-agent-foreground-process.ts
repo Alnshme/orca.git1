@@ -1,7 +1,9 @@
 import {
   isAgentForegroundWrapperProcess,
   isExpectedAgentProcess,
-  recognizeAgentProcessFromCommandLine
+  recognizeAgentProcess,
+  recognizeAgentProcessFromCommandLine,
+  type RecognizedAgentProcess
 } from '../../shared/agent-process-recognition'
 import { isShellProcess } from '../../shared/shell-process-detection'
 import {
@@ -87,11 +89,7 @@ function windowsCandidatesContainRecognizedAgent(
   }
   return candidates
     .filter((candidate) => windowsCandidateMatchesFallbackWrapper(candidate, fallbackProcess))
-    .some(
-      (candidate) =>
-        recognizeAgentProcessFromCommandLine(candidate.command) !== null ||
-        recognizeAgentProcessFromCommandLine(candidate.name) !== null
-    )
+    .some((candidate) => recognizeWindowsCandidateAgent(candidate) !== null)
 }
 
 function resolveWindowsProcessName(
@@ -109,9 +107,7 @@ function resolveWindowsProcessName(
     return resolveWrapperForegroundProcessFromWindowsCandidates(wrapperCandidates, contextPaths)
   }
   const [candidate] = wrapperCandidates
-  const recognized =
-    recognizeAgentProcessFromCommandLine(candidate.command) ??
-    recognizeAgentProcessFromCommandLine(candidate.name)
+  const recognized = recognizeWindowsCandidateAgent(candidate)
   if (recognized) {
     return recognized.processName
   }
@@ -268,10 +264,20 @@ function commandLineContainsPath(haystack: string, contextPath: string): boolean
 }
 
 function recognizeWindowsProcessCandidate(candidate: WindowsProcessRow): string | null {
-  const recognized =
+  return recognizeWindowsCandidateAgent(candidate)?.processName ?? null
+}
+
+function recognizeWindowsCandidateAgent(
+  candidate: WindowsProcessRow
+): RecognizedAgentProcess | null {
+  // Why: a renamed/forked agent binary hides from its command line and node-pty
+  // name, but the CIM scan already carries its real image path — recognize the
+  // executable basename with no extra probe (the ExecutablePath is free here).
+  return (
     recognizeAgentProcessFromCommandLine(candidate.command) ??
-    recognizeAgentProcessFromCommandLine(candidate.name)
-  return recognized?.processName ?? null
+    recognizeAgentProcessFromCommandLine(candidate.name) ??
+    (candidate.executablePath ? recognizeAgentProcess(candidate.executablePath) : null)
+  )
 }
 
 function windowsCandidateMatchesFallbackWrapper(
