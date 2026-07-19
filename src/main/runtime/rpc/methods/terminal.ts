@@ -2449,13 +2449,21 @@ export const TERMINAL_METHODS: RpcAnyMethod[] = [
               condition: 'exit',
               signal: stream.exitWaiterAbort.signal
             })
-            .then(() => {
+            .then((wait) => {
               if (streams.get(request.streamId) === stream) {
+                // Why: the host owns terminal lifecycle. A genuine PTY exit emits
+                // a typed `exited` frame before `end` so clients retire the tab on
+                // real death instead of inferring it from a bare stream `end` —
+                // which the stale/no_connected_pty paths also send (with an error
+                // frame, never `exited`). Additive: old clients ignore the type.
+                emit({ type: 'exited', streamId: request.streamId, exitCode: wait.exitCode })
                 detachStream(request.streamId, true)
               }
             })
             .catch(() => {
               if (streams.get(request.streamId) === stream) {
+                // No `exited` frame here: an aborted/stale exit-wait is a mirror
+                // retire (reattach), not a genuine process death.
                 detachStream(request.streamId, true)
               }
             })
