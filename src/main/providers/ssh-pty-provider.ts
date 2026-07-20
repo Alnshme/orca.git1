@@ -1,18 +1,13 @@
 import type { SshChannelMultiplexer } from '../ssh/ssh-channel-multiplexer'
 import type { IPtyProvider, PtyProcessInfo, PtySpawnOptions, PtySpawnResult } from './types'
+import type { PtyDataEvent } from './pty-provider-events'
 import { toAppSshPtyId, toRelaySshPtyId } from './ssh-pty-id'
 import { seedPowerlevel10kWizardEnv } from '../pty/powerlevel10k-wizard-env'
 import { PTY_STARTUP_INGRESS_VERSION } from '../../shared/pty-startup-ingress'
 
-type DataCallback = (payload: {
-  id: string
-  data: string
-  sequenceChars?: number
-  transformed?: boolean
-  seq?: number
-}) => void
+type DataCallback = (payload: PtyDataEvent & { terminalHandle?: string }) => void
 type ReplayCallback = (payload: { id: string; data: string }) => void
-type ExitCallback = (payload: { id: string; code: number }) => void
+type ExitCallback = (payload: { id: string; code: number; terminalHandle?: string }) => void
 type RemoteCliBridgeEnv = {
   binDir: string
   relayDir: string
@@ -38,9 +33,7 @@ export function isSshPtyIdentityMismatchError(err: unknown): boolean {
 // timeout — convert only here, at the RPC itself, so sequential relay calls share
 // the remaining budget (undefined keeps the multiplexer default timeout).
 function relayTimeoutOptions(deadlineMs: number | undefined): { timeoutMs: number } | undefined {
-  return deadlineMs === undefined
-    ? undefined
-    : { timeoutMs: Math.max(1, deadlineMs - Date.now()) }
+  return deadlineMs === undefined ? undefined : { timeoutMs: Math.max(1, deadlineMs - Date.now()) }
 }
 
 /**
@@ -79,7 +72,10 @@ export class SshPtyProvider implements IPtyProvider {
                 ? { sequenceChars: params.rawLength as number }
                 : {}),
               ...(params.transformed === true ? { transformed: true } : {}),
-              ...(typeof params.seq === 'number' ? { seq: params.seq as number } : {})
+              ...(typeof params.seq === 'number' ? { seq: params.seq as number } : {}),
+              ...(typeof params.terminalHandle === 'string'
+                ? { terminalHandle: params.terminalHandle }
+                : {})
             })
           }
           break
@@ -92,7 +88,13 @@ export class SshPtyProvider implements IPtyProvider {
 
         case 'pty.exit':
           for (const cb of this.exitListeners) {
-            cb({ id: this.toAppPtyId(params.id as string), code: params.code as number })
+            cb({
+              id: this.toAppPtyId(params.id as string),
+              code: params.code as number,
+              ...(typeof params.terminalHandle === 'string'
+                ? { terminalHandle: params.terminalHandle }
+                : {})
+            })
           }
           break
       }

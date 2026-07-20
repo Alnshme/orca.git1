@@ -1120,13 +1120,22 @@ export class SshRelaySession {
   private wireUpPtyEvents(ptyProvider: SshPtyProvider): void {
     ptyProvider.onData((payload) => {
       const rawLength = payload.sequenceChars ?? payload.data.length
-      const seq = this.runtime?.onPtyData(
-        payload.id,
-        payload.data,
-        Date.now(),
-        rawLength,
-        payload.transformed
-      )
+      const seq = payload.terminalHandle
+        ? this.runtime?.onPtyData(
+            payload.id,
+            payload.data,
+            Date.now(),
+            rawLength,
+            payload.transformed ?? false,
+            payload.terminalHandle
+          )
+        : this.runtime?.onPtyData(
+            payload.id,
+            payload.data,
+            Date.now(),
+            rawLength,
+            payload.transformed
+          )
       const win = this.getMainWindow()
       if (!win || win.isDestroyed()) {
         return
@@ -1169,7 +1178,11 @@ export class SshRelaySession {
       deletePtyOwnership(payload.id)
       this.forwardedReattachReplayByPty.delete(payload.id)
       this.store.markSshRemotePtyLease(this.targetId, relayPtyId, 'terminated')
-      this.runtime?.onPtyExit(payload.id, payload.code)
+      if (payload.terminalHandle) {
+        this.runtime?.onPtyExit(payload.id, payload.code, payload.terminalHandle)
+      } else {
+        this.runtime?.onPtyExit(payload.id, payload.code)
+      }
       const win = this.getMainWindow()
       if (win && !win.isDestroyed()) {
         win.webContents.send('pty:exit', payload)
