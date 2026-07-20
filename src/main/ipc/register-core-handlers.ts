@@ -86,8 +86,13 @@ type CoreHandlerLifecycleOptions = {
   onOrcaProfileAuthMutation?: () => void
   onBeforeOrcaProfileSignOut?: () => void
   getAdditionalAiVaultCodexHomePaths?: () => readonly string[]
+  getLocalRuntimePublicKeyB64?: () => string | null
 }
 
+/**
+ * Registers every main-process IPC handler group exactly once, wiring shared
+ * services and lifecycle callbacks into the individual register functions.
+ */
 export function registerCoreHandlers(
   store: Store,
   runtime: OrcaRuntimeService,
@@ -186,7 +191,7 @@ export function registerCoreHandlers(
   }
   registerFilesystemWatcherHandlers()
   registerRuntimeHandlers(runtime)
-  registerRuntimeEnvironmentHandlers(store)
+  registerRuntimeEnvironmentHandlers(store, lifecycleOptions.getLocalRuntimePublicKeyB64)
   registerEphemeralVmHandlers(store)
   registerAiVaultHandlers({
     getAdditionalCodexHomePaths: lifecycleOptions.getAdditionalAiVaultCodexHomePaths,
