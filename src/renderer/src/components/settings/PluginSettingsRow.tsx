@@ -1,8 +1,20 @@
-import { AlertTriangle, BookOpen, FileText, Loader2, MoreHorizontal, Trash2 } from 'lucide-react'
+import {
+  AlertTriangle,
+  BadgeCheck,
+  FileText,
+  Loader2,
+  MoreHorizontal,
+  Palette,
+  RotateCcw,
+  Trash2
+} from 'lucide-react'
 import type { PluginHostListEntry, PluginHostLogLine } from '../../../../preload/api-types'
+import type { PluginTerminalThemeRegistration } from '../../../../shared/plugins/plugin-terminal-theme-artifact'
 import { translate } from '@/i18n/i18n'
+import { PluginCatalogAvatar } from '../plugin-catalog/PluginCatalogAvatar'
 import { invalidPluginErrorMessage } from './plugin-error-presentation'
 import { cn } from '@/lib/utils'
+import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import {
   DropdownMenu,
@@ -26,11 +38,20 @@ type PluginSettingsRowProps = {
   onReview: (pluginKey: string) => void
   onToggleEnabled: (plugin: PluginHostListEntry) => void
   onToggleLogs: (pluginKey: string) => void
-  onConfigureSkills: (pluginKey: string) => void
+  onRollbackRequest: (pluginKey: string) => void
   onRemoveRequest: (pluginKey: string) => void
+  terminalTheme?: PluginTerminalThemeRegistration
+  terminalThemeActive?: boolean
+  onApplyTerminalTheme?: (theme: PluginTerminalThemeRegistration) => void
 }
 
 function statusPresentation(plugin: PluginHostListEntry): { label: string; className: string } {
+  if (plugin.blockedByKillList) {
+    return {
+      label: translate('auto.components.settings.PluginSettingsRow.blocked', 'Blocked'),
+      className: 'border-destructive/25 bg-destructive/8 text-destructive'
+    }
+  }
   if (plugin.needsReconsent || plugin.status === 'pending') {
     return {
       label: translate('auto.components.settings.PluginSettingsRow.needsReview', 'Needs review'),
@@ -65,20 +86,6 @@ function statusPresentation(plugin: PluginHostListEntry): { label: string; class
         : translate('auto.components.settings.PluginSettingsRow.enabled', 'Enabled'),
     className: 'border-status-success-border bg-status-success-background text-status-success'
   }
-}
-
-function sourceLabel(plugin: PluginHostListEntry): string | null {
-  if (!plugin.source) {
-    return null
-  }
-  const commit = plugin.source.resolvedCommit?.slice(0, 10)
-  return commit ? `${plugin.source.reference} @ ${commit}` : plugin.source.reference
-}
-
-function trustTier(plugin: PluginHostListEntry): string {
-  return plugin.hasWorker
-    ? translate('auto.components.settings.PluginSettingsRow.workerTier', 'background worker')
-    : translate('auto.components.settings.PluginSettingsRow.panelTier', 'panel only')
 }
 
 function PluginLogs({ pluginKey, state }: { pluginKey: string; state?: PluginLogsState }) {
@@ -133,33 +140,84 @@ export function PluginSettingsRow({
   onReview,
   onToggleEnabled,
   onToggleLogs,
-  onConfigureSkills,
-  onRemoveRequest
+  onRollbackRequest,
+  onRemoveRequest,
+  terminalTheme,
+  terminalThemeActive = false,
+  onApplyTerminalTheme
 }: PluginSettingsRowProps): React.JSX.Element {
   const status = statusPresentation(plugin)
-  const source = sourceLabel(plugin)
   const needsReview = plugin.needsReconsent || plugin.status === 'pending'
   const enabled =
     plugin.status === 'running' ||
     plugin.status === 'restarting' ||
     plugin.status === 'idle' ||
     plugin.status === 'errored'
-  const switchDisabled = busy || needsReview || plugin.status === 'invalid'
+  const switchDisabled =
+    busy || needsReview || plugin.status === 'invalid' || Boolean(plugin.blockedByKillList)
+
+  // Why: the wide primary action ("Review & enable" / "Use theme" / "In use")
+  // renders on its own footer row so it never wraps the compact toggle +
+  // overflow cluster to an inconsistent position between card types.
+  const themeAction =
+    !needsReview && enabled && terminalTheme && onApplyTerminalTheme ? (
+      terminalThemeActive ? (
+        <Badge variant="secondary">
+          {translate('auto.components.settings.PluginSettingsRow.inUse', 'In use')}
+        </Badge>
+      ) : (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => onApplyTerminalTheme(terminalTheme)}
+        >
+          <Palette />
+          {translate('auto.components.settings.PluginSettingsRow.useTheme', 'Use theme')}
+        </Button>
+      )
+    ) : null
+  const reviewAction = needsReview ? (
+    <Button
+      variant="secondary"
+      size="sm"
+      disabled={busy}
+      onClick={() => onReview(plugin.pluginKey)}
+    >
+      {translate('auto.components.settings.PluginSettingsRow.reviewAndEnable', 'Review & enable')}
+    </Button>
+  ) : null
+  const footerAction = reviewAction ?? themeAction
 
   return (
-    <div
-      className="px-4 py-3 [&+&]:border-t [&+&]:border-border/60"
+    <article
+      className="flex min-h-36 flex-col rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-xs"
       data-plugin-key={plugin.pluginKey}
     >
-      <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-48 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">{plugin.name}</span>
-            <span className="font-mono text-xs text-muted-foreground">v{plugin.version}</span>
+      <div className="flex items-start gap-3">
+        <PluginCatalogAvatar name={plugin.name} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <h4 className="text-sm font-semibold">{plugin.name}</h4>
+            {plugin.official ? (
+              <BadgeCheck
+                className="size-4 shrink-0 text-muted-foreground"
+                role="img"
+                aria-label={translate(
+                  'auto.components.settings.PluginSettingsRow.official',
+                  'Official'
+                )}
+              />
+            ) : null}
             {plugin.isDev ? (
-              <span className="rounded-full border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+              <Badge variant="outline" className="text-[10px] text-muted-foreground">
                 {translate('auto.components.settings.PluginSettingsRow.dev', 'Dev')}
-              </span>
+              </Badge>
+            ) : null}
+            {plugin.bundled ? (
+              <Badge variant="secondary">
+                {translate('auto.components.settings.PluginSettingsRow.bundled', 'Bundled')}
+              </Badge>
             ) : null}
             <span
               className={cn(
@@ -173,19 +231,43 @@ export function PluginSettingsRow({
             {busy ? <Loader2 className="size-3.5 animate-spin text-muted-foreground" /> : null}
           </div>
           <p className="mt-0.5 truncate text-xs text-muted-foreground">
-            {plugin.publisher ? `${plugin.publisher} · ` : null}
-            {plugin.pluginKey}
+            {plugin.publisher ? `${plugin.publisher} · ` : null}v{plugin.version}
           </p>
-          {source ? (
-            <p className="mt-1 truncate font-mono text-xs text-muted-foreground" title={source}>
-              {source}
+          <p className="mt-3 line-clamp-2 min-h-10 text-sm leading-5 text-muted-foreground">
+            {plugin.description ??
+              translate(
+                'auto.components.settings.PluginSettingsRow.noDescription',
+                'No description provided.'
+              )}
+          </p>
+          {plugin.blockedByKillList ? (
+            <p className="mt-1.5 flex items-start gap-1.5 text-xs leading-5 text-destructive">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                {translate(
+                  'auto.components.settings.PluginSettingsRow.killListMessage',
+                  "Orca's safety list disabled this plugin: {{value0}}",
+                  { value0: plugin.blockedByKillList.reason }
+                )}
+                {plugin.blockedByKillList.advisoryUrl ? (
+                  <>
+                    {' '}
+                    <a
+                      href={plugin.blockedByKillList.advisoryUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline underline-offset-2"
+                    >
+                      {translate(
+                        'auto.components.settings.PluginSettingsRow.viewAdvisory',
+                        'View advisory'
+                      )}
+                    </a>
+                  </>
+                ) : null}
+              </span>
             </p>
           ) : null}
-          <p className="mt-1 text-xs text-muted-foreground">
-            {[...plugin.capabilities.map((capability) => capability.kind), trustTier(plugin)].join(
-              ' · '
-            )}
-          </p>
           {plugin.error ? (
             <p className="mt-1.5 flex items-start gap-1.5 text-xs leading-5 text-destructive">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
@@ -207,17 +289,7 @@ export function PluginSettingsRow({
             </p>
           ) : null}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          {needsReview ? (
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={busy}
-              onClick={() => onReview(plugin.pluginKey)}
-            >
-              {translate('auto.components.settings.PluginSettingsRow.review', 'Review permissions')}
-            </Button>
-          ) : null}
+        <div className="flex shrink-0 items-center gap-1">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -240,16 +312,13 @@ export function PluginSettingsRow({
                   ? translate('auto.components.settings.PluginSettingsRow.hideLogs', 'Hide logs')
                   : translate('auto.components.settings.PluginSettingsRow.viewLogs', 'View logs')}
               </DropdownMenuItem>
-              {plugin.hasSkills ? (
-                <DropdownMenuItem onSelect={() => onConfigureSkills(plugin.pluginKey)}>
-                  <BookOpen />
-                  {translate(
-                    'auto.components.settings.PluginSettingsRow.configureSkills',
-                    'Configure skills'
-                  )}
+              {plugin.source?.kind === 'marketplace' ? (
+                <DropdownMenuItem onSelect={() => onRollbackRequest(plugin.pluginKey)}>
+                  <RotateCcw />
+                  {translate('auto.components.settings.PluginSettingsRow.rollback', 'Roll back')}
                 </DropdownMenuItem>
               ) : null}
-              {!plugin.isDev ? (
+              {!plugin.isDev && !plugin.bundled ? (
                 <DropdownMenuItem
                   variant="destructive"
                   onSelect={() => onRemoveRequest(plugin.pluginKey)}
@@ -280,7 +349,12 @@ export function PluginSettingsRow({
           />
         </div>
       </div>
+      {footerAction ? (
+        <div className="mt-auto flex flex-wrap items-center justify-end gap-2 pt-3">
+          {footerAction}
+        </div>
+      ) : null}
       {logsOpen ? <PluginLogs pluginKey={plugin.pluginKey} state={logsState} /> : null}
-    </div>
+    </article>
   )
 }

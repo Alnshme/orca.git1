@@ -36,6 +36,9 @@ describe('plugin language-pack artifacts', () => {
   it.each([
     'PluginConsentDialog',
     'PluginKeybindingConsentPreview',
+    'PluginMarketplaceListingRow',
+    'PluginMarketplacePreviewDialog',
+    'PluginMarketplaceSourceDialog',
     'PluginVmRecipeConsentPreview'
   ])('prevents language packs from rewriting %s security copy', (component) => {
     expect(

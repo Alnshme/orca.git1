@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "pluginKey": "stablyai.orca-midnight-theme",
+      "path": "stablyai.orca-midnight-theme",
+      "contentHash": "9a2c495cc0cf132941e43386988175ebd36b59cb04a87472c57a2a9cdcdb7027"
+    }
+  ]
+}

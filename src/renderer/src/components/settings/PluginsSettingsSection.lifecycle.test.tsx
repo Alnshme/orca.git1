@@ -37,6 +37,13 @@ vi.mock('../ui/dropdown-menu', () => ({
 }))
 
 vi.mock('./PluginInstallDialog', () => ({ PluginInstallDialog: () => null }))
+vi.mock('./PluginMarketplaceBrowser', () => ({
+  PluginMarketplaceBrowser: ({
+    renderInstalledContent
+  }: {
+    renderInstalledContent?: (search: string) => React.ReactNode
+  }) => <>{renderInstalledContent?.('')}</>
+}))
 vi.mock('./PluginConsentDialog', () => ({
   PluginConsentDialog: ({
     plugin,
@@ -70,6 +77,16 @@ vi.mock('./PluginRemoveDialog', () => ({
     onConfirm: (key: string) => void
   }) =>
     plugin ? <button onClick={() => onConfirm(plugin.pluginKey)}>Confirm remove</button> : null
+}))
+vi.mock('./PluginRollbackDialog', () => ({
+  PluginRollbackDialog: ({
+    plugin,
+    onConfirm
+  }: {
+    plugin: PluginHostListEntry | null
+    onConfirm: (key: string) => void
+  }) =>
+    plugin ? <button onClick={() => onConfirm(plugin.pluginKey)}>Confirm rollback</button> : null
 }))
 
 const plugin: PluginHostListEntry = {
@@ -149,7 +166,16 @@ function installApi(overrides: Record<string, unknown> = {}): {
         remove: vi.fn().mockResolvedValue([]),
         getLogs: vi.fn().mockResolvedValue([]),
         consent: vi.fn().mockResolvedValue([plugin]),
+        listTerminalThemes: vi.fn().mockResolvedValue([]),
         install: vi.fn(),
+        rollbackMarketplacePlugin: vi.fn().mockResolvedValue({
+          ok: true,
+          pluginKey: plugin.pluginKey,
+          version: plugin.version,
+          contentHash: 'previous-content',
+          consentFingerprint: plugin.consentFingerprint,
+          resolvedCommit: 'previous-commit'
+        }),
         ...overrides
       }
     }
@@ -259,6 +285,84 @@ describe('PluginsSettingsSection lifecycle', () => {
     expect(window.api.plugins.remove).toHaveBeenCalledWith({ pluginKey: plugin.pluginKey })
   })
 
+  it('applies a sole terminal theme when its plugin is approved', async () => {
+    const pendingThemePlugin: PluginHostListEntry = {
+      ...plugin,
+      pluginKey: 'acme.terminal-theme',
+      name: 'Acme Terminal',
+      status: 'pending',
+      capabilities: []
+    }
+    const themeId = 'plugin:acme.terminal-theme/main' as const
+    installApi({
+      list: vi.fn().mockResolvedValue([pendingThemePlugin]),
+      consent: vi.fn().mockResolvedValue([{ ...pendingThemePlugin, status: 'idle' }]),
+      listTerminalThemes: vi.fn().mockResolvedValue([
+        {
+          id: themeId,
+          pluginKey: pendingThemePlugin.pluginKey,
+          label: 'Acme Terminal',
+          mode: 'dark',
+          terminal: { background: '#000000', foreground: '#ffffff', red: '#ff0000' }
+        }
+      ])
+    })
+    const updateSettings = vi.fn().mockResolvedValue(undefined)
+    const settings = {
+      ...getDefaultSettings('/tmp'),
+      pluginSystemEnabled: true,
+      theme: 'dark' as const
+    }
+    const { container } = await renderSection(settings, updateSettings)
+    const findButton = (label: string): HTMLButtonElement | undefined =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === label
+      )
+
+    await act(async () => click(findButton('Review & enable')!))
+    await act(async () => click(findButton('Approve')!))
+
+    expect(updateSettings).toHaveBeenCalledWith({ terminalThemeDark: themeId })
+  })
+
+  it('confirms marketplace rollback before invoking plugin IPC', async () => {
+    const marketplacePlugin: PluginHostListEntry = {
+      ...plugin,
+      source: {
+        kind: 'marketplace',
+        reference: 'https://example.com/notes.git',
+        resolvedCommit: 'current-commit',
+        contentHash: 'current-content',
+        marketplace: {
+          reference: 'https://example.com/marketplace.git',
+          resolvedCommit: 'marketplace-commit'
+        }
+      }
+    }
+    installApi({ list: vi.fn().mockResolvedValue([marketplacePlugin]) })
+    const { container } = await renderSection()
+    const rollbackAction = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Roll back'
+    )
+    if (!rollbackAction) {
+      throw new Error('missing rollback action')
+    }
+
+    await act(async () => click(rollbackAction))
+    expect(window.api.plugins.rollbackMarketplacePlugin).not.toHaveBeenCalled()
+    const confirm = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Confirm rollback'
+    )
+    if (!confirm) {
+      throw new Error('missing rollback confirmation')
+    }
+    await act(async () => click(confirm))
+
+    expect(window.api.plugins.rollbackMarketplacePlugin).toHaveBeenCalledWith({
+      pluginKey: plugin.pluginKey
+    })
+  })
+
   it('accepts overlapping mutations in completion order without regressing final state', async () => {
     const firstToggle = deferred<PluginHostListEntry[]>()
     const secondToggle = deferred<PluginHostListEntry[]>()
@@ -351,7 +455,7 @@ describe('PluginsSettingsSection lifecycle', () => {
         (button) => button.textContent?.trim() === label
       )
 
-    act(() => click(findButton('Review permissions')!))
+    act(() => click(findButton('Review & enable')!))
     act(() => click(findButton('Mark consent dirty')!))
     act(() => click(findButton('View logs')!))
     act(() => click(findButton('Remove')!))
@@ -367,7 +471,7 @@ describe('PluginsSettingsSection lifecycle', () => {
     await act(async () => reinstalledList.resolve([pendingPlugin]))
     expect(container.textContent).not.toContain('Loading logs…')
 
-    act(() => click(findButton('Review permissions')!))
+    act(() => click(findButton('Review & enable')!))
     expect(container.textContent).not.toContain('Consent local state')
     act(() => click(findButton('View logs')!))
     await act(async () => freshLogs.resolve([{ ts: 2, level: 'info', line: 'fresh installation' }]))

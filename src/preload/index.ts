@@ -565,8 +565,6 @@ const api = {
     listIconThemes: () => ipcRenderer.invoke('plugins:listIconThemes'),
     loadIconTheme: (id) => ipcRenderer.invoke('plugins:loadIconTheme', id),
     listTerminalThemes: () => ipcRenderer.invoke('plugins:listTerminalThemes'),
-    listSkillStore: () => ipcRenderer.invoke('plugins:listSkillStore'),
-    setSkillMapping: (mapping) => ipcRenderer.invoke('plugins:setSkillMapping', mapping),
     consent: (args: PluginConsentRequest): Promise<PluginHostListEntry[]> =>
       ipcRenderer.invoke('plugins:consent', args),
     setEnabled: (args: { pluginKey: string; enabled: boolean }): Promise<PluginHostListEntry[]> =>

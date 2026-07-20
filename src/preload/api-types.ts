@@ -57,10 +57,6 @@ import type { PluginConsentRequest } from '../shared/plugins/plugin-consent-requ
 import type { PluginThemeRegistration } from '../shared/plugins/plugin-theme-artifact'
 import type { PluginLanguagePackRegistration } from '../shared/plugins/plugin-language-pack-artifact'
 import type {
-  PluginSkillContributionMapping,
-  PluginSkillStoreSnapshot
-} from '../shared/plugins/plugin-skill-store'
-import type {
   PluginIconThemeMetadata,
   PluginIconThemeRegistration
 } from '../shared/plugins/plugin-icon-theme-artifact'
@@ -961,7 +957,6 @@ export type PluginHostListEntry = {
     keybindings: { key: string; when: 'global' | 'worktree' }[]
   }[]
   hasWorker: boolean
-  hasSkills?: boolean
   vmRecipes?: {
     id: string
     name: string
@@ -1010,6 +1005,7 @@ export type PluginMarketplaceHostSourceState = {
     fetchedAt: number
   } | null
   stale: boolean
+  official: boolean
   error?: string
 }
 
@@ -3255,8 +3251,6 @@ export type PreloadApi = {
     listIconThemes: () => Promise<PluginIconThemeMetadata[]>
     loadIconTheme: (id: string) => Promise<PluginIconThemeRegistration | null>
     listTerminalThemes: () => Promise<PluginTerminalThemeRegistration[]>
-    listSkillStore: () => Promise<PluginSkillStoreSnapshot>
-    setSkillMapping: (mapping: PluginSkillContributionMapping) => Promise<PluginSkillStoreSnapshot>
     /** Records the consent-dialog answer; approval is keyed to the plugin's
      *  current capability and trusted-worker fingerprint. */
     consent: (args: PluginConsentRequest) => Promise<PluginHostListEntry[]>

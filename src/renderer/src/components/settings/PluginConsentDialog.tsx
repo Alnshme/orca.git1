@@ -6,6 +6,8 @@ import { pluginConsentErrorMessage } from './plugin-error-presentation'
 import { Button } from '../ui/button'
 import { PluginVmRecipeConsentPreview } from './PluginVmRecipeConsentPreview'
 import { PluginKeybindingConsentPreview } from './PluginKeybindingConsentPreview'
+import { PluginConsentProvenance } from './PluginConsentProvenance'
+import { pluginCapabilityDescription } from './plugin-capability-presentation'
 import {
   Dialog,
   DialogContent,
@@ -37,63 +39,50 @@ function trustTier(plugin: PluginHostListEntry): string {
       'Instructional content — runs later under user or agent authority'
     )
   }
+  if (plugin.panels.length === 0 && plugin.capabilities.length === 0) {
+    return translate(
+      'auto.components.settings.PluginConsentDialog.declarativeTrust',
+      'Declarative content — no plugin code'
+    )
+  }
   return translate(
     'auto.components.settings.PluginConsentDialog.panelTrust',
-    'Panel or inert content — no worker process'
+    'Panel or host-integrated content — no worker process'
   )
-}
-
-function capabilityDescription(kind: string, fallback: string): string {
-  switch (kind) {
-    case 'workspace:read':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.workspaceRead',
-        'Read the name, branch, and terminal list of your focused worktree'
-      )
-    case 'terminal:send':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.terminalSend',
-        'Type text into a terminal you can see (always a specific terminal)'
-      )
-    case 'notifications:show':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.notificationsShow',
-        'Show desktop notifications labeled with the plugin name'
-      )
-    case 'storage':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.storage',
-        "Store data in the plugin's own storage folder"
-      )
-    case 'secrets':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.secrets',
-        "Store and read secrets in the plugin's own encrypted vault"
-      )
-    case 'events:subscribe':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.eventsSubscribe',
-        'Get notified when worktrees are created or removed and when agent status changes'
-      )
-    case 'settings:own':
-      return translate(
-        'auto.components.settings.PluginConsentDialog.capability.settingsOwn',
-        "Read and change the plugin's own settings"
-      )
-    default:
-      return fallback
-  }
 }
 
 function hasInstructionalContent(plugin: PluginHostListEntry): boolean {
   return (
-    plugin.hasSkills ||
     (plugin.vmRecipes?.length ?? 0) > 0 ||
     plugin.commands.some((command) => command.keybindings.length > 0)
   )
 }
 
+/** Short one-word trust label for the header chip; the single warning below
+ *  carries the full explanation. */
+function trustTierShort(plugin: PluginHostListEntry): string {
+  if (plugin.hasWorker) {
+    return translate('auto.components.settings.PluginConsentDialog.trustShortWorker', 'Worker')
+  }
+  if (hasInstructionalContent(plugin)) {
+    return translate(
+      'auto.components.settings.PluginConsentDialog.trustShortInstructional',
+      'Instructional'
+    )
+  }
+  if (plugin.panels.length > 0 || plugin.capabilities.length > 0) {
+    return translate('auto.components.settings.PluginConsentDialog.trustShortPanel', 'Panel')
+  }
+  return translate(
+    'auto.components.settings.PluginConsentDialog.trustShortDeclarative',
+    'Declarative'
+  )
+}
+
 function consentTitle(plugin: PluginHostListEntry): string {
+  if (!plugin.hasWorker && plugin.capabilities.length === 0 && !hasInstructionalContent(plugin)) {
+    return translate('auto.components.settings.PluginConsentDialog.reviewTitle', 'Review plugin')
+  }
   if (!hasInstructionalContent(plugin)) {
     return translate('auto.components.settings.PluginConsentDialog.title', 'Review permissions')
   }
@@ -118,7 +107,6 @@ export function PluginConsentDialog({
   const keepDisabledRef = useRef<HTMLButtonElement>(null)
   const [busyDecision, setBusyDecision] = useState<'approve' | 'keep-disabled' | null>(null)
   const [error, setError] = useState<string | null>(null)
-
   const decide = async (decision: 'approve' | 'keep-disabled'): Promise<void> => {
     if (!plugin?.consentFingerprint || busyDecision) {
       return
@@ -146,7 +134,7 @@ export function PluginConsentDialog({
       }}
     >
       <DialogContent
-        className="max-h-[calc(100vh-3rem)] overflow-y-auto scrollbar-sleek sm:max-w-lg"
+        className="plugin-security-chrome max-h-[calc(100vh-3rem)] overflow-y-auto scrollbar-sleek sm:max-w-xl"
         onOpenAutoFocus={(event) => {
           // Why: dismissal is the safety-preserving path, so it receives initial focus.
           event.preventDefault()
@@ -173,35 +161,19 @@ export function PluginConsentDialog({
                 )}
               </p>
             ) : null}
-            <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
-              <dt className="text-xs text-muted-foreground">
-                {translate('auto.components.settings.PluginConsentDialog.source', 'Source')}
-              </dt>
-              <dd className="truncate font-mono text-xs" title={plugin.source?.reference}>
-                {plugin.source?.reference ??
-                  translate(
-                    'auto.components.settings.PluginConsentDialog.unknownSource',
-                    'Not available'
-                  )}
-              </dd>
-              <dt className="text-xs text-muted-foreground">
-                {translate('auto.components.settings.PluginConsentDialog.commit', 'Commit')}
-              </dt>
-              <dd
-                className={plugin.source?.resolvedCommit ? 'truncate font-mono text-xs' : 'text-sm'}
-                title={plugin.source?.resolvedCommit ?? undefined}
+            <div className="flex flex-wrap items-center gap-2">
+              <PluginConsentProvenance
+                official={plugin.official}
+                publisher={plugin.publisher}
+                source={plugin.source}
+              />
+              <span
+                className="inline-flex items-center rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+                title={trustTier(plugin)}
               >
-                {plugin.source?.resolvedCommit ??
-                  translate(
-                    'auto.components.settings.PluginConsentDialog.localCommit',
-                    'Not available (local folder)'
-                  )}
-              </dd>
-              <dt className="text-xs text-muted-foreground">
-                {translate('auto.components.settings.PluginConsentDialog.trust', 'Trust tier')}
-              </dt>
-              <dd>{trustTier(plugin)}</dd>
-            </dl>
+                {trustTierShort(plugin)}
+              </span>
+            </div>
             {plugin.capabilities.length > 0 ? (
               <div className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted-foreground">
@@ -215,7 +187,7 @@ export function PluginConsentDialog({
                     <div key={capability.kind} className="flex items-start gap-2 text-sm leading-6">
                       <Check className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
                       <span>
-                        {capabilityDescription(capability.kind, capability.description)}{' '}
+                        {pluginCapabilityDescription(capability.kind, capability.description)}{' '}
                         <span className="font-mono text-[11px] text-muted-foreground">
                           ({capability.kind})
                         </span>
@@ -238,38 +210,24 @@ export function PluginConsentDialog({
                         'auto.components.settings.PluginConsentDialog.instructionalWarning',
                         'This plugin has no worker process. Its instructional content can still cause actions when you or an agent use it. Review the instructions and commands below before enabling it.'
                       )
-                    : translate(
-                        'auto.components.settings.PluginConsentDialog.panelWarning',
-                        "These permissions limit how the plugin uses Orca's API. This plugin has no worker process."
-                      )}
+                    : plugin.capabilities.length > 0 || plugin.panels.length > 0
+                      ? translate(
+                          'auto.components.settings.PluginConsentDialog.panelWarning',
+                          "These permissions limit how the plugin uses Orca's API. This plugin has no background worker."
+                        )
+                      : translate(
+                          'auto.components.settings.PluginConsentDialog.declarativeWarning',
+                          "This plugin contributes validated content only. It does not run a background worker or receive access to Orca's API."
+                        )}
               </span>
             </div>
-            {plugin.hasSkills ? (
-              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/50 px-3.5 py-3 text-sm leading-6">
-                <AlertTriangle className="mt-1 size-4 shrink-0" />
-                <span>
-                  {translate(
-                    'auto.components.settings.PluginConsentDialog.skillWarning',
-                    'This plugin installs instructional skills. Agents read those instructions and may act on them with the full authority you give the agent.'
-                  )}
-                </span>
-              </div>
-            ) : null}
             <PluginKeybindingConsentPreview commands={plugin.commands} />
             <PluginVmRecipeConsentPreview recipes={plugin.vmRecipes ?? []} />
             {error ? <p className="text-xs text-destructive">{error}</p> : null}
             <DialogFooter>
               <Button
-                variant="outline"
-                size="sm"
-                disabled={Boolean(busyDecision)}
-                onClick={() => void decide('approve')}
-              >
-                {busyDecision === 'approve' ? <Loader2 className="animate-spin" /> : null}
-                {translate('auto.components.settings.PluginConsentDialog.enable', 'Enable plugin')}
-              </Button>
-              <Button
                 ref={keepDisabledRef}
+                variant="ghost"
                 size="sm"
                 disabled={Boolean(busyDecision)}
                 onClick={() => void decide('keep-disabled')}
@@ -279,6 +237,14 @@ export function PluginConsentDialog({
                   'auto.components.settings.PluginConsentDialog.keepDisabled',
                   'Keep Disabled'
                 )}
+              </Button>
+              <Button
+                size="sm"
+                disabled={Boolean(busyDecision)}
+                onClick={() => void decide('approve')}
+              >
+                {busyDecision === 'approve' ? <Loader2 className="animate-spin" /> : null}
+                {translate('auto.components.settings.PluginConsentDialog.enable', 'Enable plugin')}
               </Button>
             </DialogFooter>
           </>

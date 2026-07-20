@@ -2,11 +2,24 @@ import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import { getDefaultSettings } from '../../shared/constants'
 import type { GlobalSettings } from '../../shared/types'
+import { pluginManifestSchema } from '../../shared/plugins/plugin-manifest'
 import type { Store } from '../persistence'
 import { applyPluginConsent, applyPluginEnablement } from './plugin-enablement'
+import type { ValidDiscoveredPlugin } from './plugin-discovery'
 import type { PluginService } from './plugin-service'
 
 const pluginKey = 'orca-samples.demo'
+const manifest = pluginManifestSchema.parse({
+  manifestVersion: 1,
+  id: 'demo',
+  publisher: 'orca-samples',
+  name: 'Demo',
+  version: '1.0.0',
+  engines: { orca: '>=1.0.0' },
+  pluginApi: 1,
+  contributes: {},
+  capabilities: []
+})
 
 function createStore(): {
   store: Store
@@ -24,13 +37,23 @@ function createStore(): {
   }
 }
 
-function createPluginService(getFingerprint: () => string): PluginService {
+function createPluginService(
+  getFingerprint: () => string,
+  overrides: Partial<ValidDiscoveredPlugin> = {}
+): PluginService {
   return {
     findValidPlugin: (requestedKey: string) =>
       requestedKey === pluginKey
-        ? ({ pluginKey, consentFingerprint: getFingerprint() } as ReturnType<
-            PluginService['findValidPlugin']
-          >)
+        ? {
+            pluginKey,
+            rootDir: tmpdir(),
+            manifest,
+            consentFingerprint: getFingerprint(),
+            consentContentHash: null,
+            contentHash: null,
+            isDev: true,
+            ...overrides
+          }
         : null,
     reconcileActivationState: vi.fn().mockResolvedValue(undefined)
   } as unknown as PluginService

@@ -2,7 +2,7 @@
 
 import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PluginHostListEntry } from '../../../../preload/api-types'
 import { PluginConsentDialog } from './PluginConsentDialog'
 
@@ -30,8 +30,16 @@ const plugin: PluginHostListEntry = {
   }
 }
 
+beforeEach(() => {
+  Object.defineProperty(window, 'api', {
+    configurable: true,
+    value: { plugins: {} }
+  })
+})
+
 afterEach(() => {
   document.body.innerHTML = ''
+  Reflect.deleteProperty(window, 'api')
 })
 
 async function renderConsent(
@@ -58,6 +66,7 @@ async function renderConsent(
     )
   }
   await act(async () => root.render(<Harness />))
+  await act(() => new Promise<void>((resolve) => queueMicrotask(resolve)))
 }
 
 describe('PluginConsentDialog', () => {
@@ -94,12 +103,20 @@ describe('PluginConsentDialog', () => {
   it('shows provenance, capabilities, worker warning, and focuses the safe default', async () => {
     await renderConsent(plugin, vi.fn().mockResolvedValue(undefined))
 
-    expect(document.body.textContent).toContain(plugin.source?.reference)
-    expect(document.body.textContent).toContain(plugin.source?.resolvedCommit)
+    // Provenance leads with a short badge + a short trust chip; the full
+    // source URL and commit are tucked behind the "Source" details popover.
+    expect(document.body.textContent).toContain(plugin.publisher)
+    expect(document.body.textContent).toContain('Worker')
+    expect(
+      Array.from(document.querySelectorAll('button')).some(
+        (candidate) => candidate.textContent?.trim() === 'Source'
+      )
+    ).toBe(true)
     expect(document.body.textContent).toContain('Run a background worker process')
     expect(document.body.textContent).toContain(
       'full access to your files, network, and other processes'
     )
+    expect(document.querySelector('[role="dialog"]')?.classList).toContain('plugin-security-chrome')
     expect(document.activeElement?.textContent).toContain('Keep Disabled')
   })
 
@@ -116,17 +133,29 @@ describe('PluginConsentDialog', () => {
     )
 
     expect(document.body.textContent).toContain(
-      "These permissions limit how the plugin uses Orca's API. This plugin has no worker process."
+      "These permissions limit how the plugin uses Orca's API. This plugin has no background worker."
     )
     expect(document.body.textContent).not.toContain('full access to your files')
   })
 
-  it('discloses that contributed skills run as agent instructions', async () => {
-    await renderConsent({ ...plugin, hasSkills: true }, vi.fn().mockResolvedValue(undefined))
-
-    expect(document.body.textContent).toContain(
-      'Agents read those instructions and may act on them with the full authority you give the agent.'
+  it('describes inert content without pretending it requested permissions', async () => {
+    await renderConsent(
+      {
+        ...plugin,
+        pluginKey: 'acme.icons',
+        name: 'Acme Icons',
+        hasWorker: false,
+        capabilities: []
+      },
+      vi.fn().mockResolvedValue(undefined)
     )
+
+    expect(document.body.textContent).toContain('Review plugin')
+    expect(document.body.textContent).toContain('Declarative')
+    expect(document.body.textContent).toContain(
+      "This plugin contributes validated content only. It does not run a background worker or receive access to Orca's API."
+    )
+    expect(document.body.textContent).not.toContain('These permissions limit')
   })
 
   it('shows every VM recipe lifecycle command verbatim', async () => {
@@ -152,9 +181,7 @@ describe('PluginConsentDialog', () => {
       vi.fn().mockResolvedValue(undefined)
     )
 
-    expect(document.body.textContent).toContain(
-      'Instructional content — runs later under user or agent authority'
-    )
+    expect(document.body.textContent).toContain('Instructional')
     expect(document.body.textContent).toContain('Review plugin content')
     expect(document.body.textContent).toContain(
       'Its instructional content can still cause actions when you or an agent use it.'

@@ -9045,7 +9045,7 @@
         },
         "PluginConsentDialog": {
           "workerTrust": "Background worker — runs its own process",
-          "panelTrust": "Panel or inert content — no worker process",
+          "panelTrust": "Panel or host-integrated content — no worker process",
           "decisionFailed": "Could not save the permission decision. Try again.",
           "title": "Review permissions",
           "mixedTitle": "Review access and content",
@@ -9061,7 +9061,7 @@
           "warning": "These permissions limit how the plugin uses Orca's API. Its worker still runs as a normal process on your computer with full access to your files, network, and other processes.",
           "enable": "Enable plugin",
           "keepDisabled": "Keep Disabled",
-          "panelWarning": "These permissions limit how the plugin uses Orca's API. This plugin has no worker process.",
+          "panelWarning": "These permissions limit how the plugin uses Orca's API. This plugin has no background worker.",
           "instructionalWarning": "This plugin has no worker process. Its instructional content can still cause actions when you or an agent use it. Review the instructions and commands below before enabling it.",
           "capability": {
             "workspaceRead": "Read the name, branch, and terminal list of your focused worktree",
@@ -9073,7 +9073,14 @@
             "settingsOwn": "Read and change the plugin's own settings"
           },
           "skillWarning": "This plugin installs instructional skills. Agents read those instructions and may act on them with the full authority you give the agent.",
-          "instructionalTrust": "Instructional content — runs later under user or agent authority"
+          "instructionalTrust": "Instructional content — runs later under user or agent authority",
+          "declarativeTrust": "Declarative content — no plugin code",
+          "reviewTitle": "Review plugin",
+          "declarativeWarning": "This plugin contributes validated content only. It does not run a background worker or receive access to Orca's API.",
+          "trustShortWorker": "Worker",
+          "trustShortInstructional": "Instructional",
+          "trustShortPanel": "Panel",
+          "trustShortDeclarative": "Declarative"
         },
         "PluginDevelopmentSection": {
           "pathRequired": "Enter a plugin folder path.",
@@ -9136,7 +9143,16 @@
           "invalidPluginError": "The plugin manifest or installed files are invalid. Fix the plugin, then refresh.",
           "runtimeError": "The plugin stopped after an activation or worker error.",
           "disableLabel": "Disable {{value0}}",
-          "configureSkills": "Configure skills"
+          "blocked": "Blocked",
+          "official": "Official",
+          "bundled": "Bundled",
+          "killListMessage": "Orca's safety list disabled this plugin: {{value0}}",
+          "viewAdvisory": "View advisory",
+          "rollback": "Roll back",
+          "noDescription": "No description provided.",
+          "reviewAndEnable": "Review & enable",
+          "inUse": "In use",
+          "useTheme": "Use theme"
         },
         "PluginsSettingsSection": {
           "loadFailed": "Could not load plugins.",
@@ -9153,7 +9169,12 @@
           "refresh": "Refresh",
           "tryAgain": "Try again",
           "empty": "No plugins installed. Use Install plugin to add one from a local folder or a pinned git ref.",
-          "settingsUpdateFailed": "Could not save plugin settings."
+          "settingsUpdateFailed": "Could not save plugin settings.",
+          "rollbackFailed": "Could not roll back this plugin. A previous immutable version may not be available.",
+          "noInstalledResults": "No installed plugins match this search.",
+          "themeApplyFailed": "The plugin was enabled, but Orca could not apply its terminal theme.",
+          "noInstalledResultsTitle": "No matching plugins",
+          "emptyTitle": "No plugins installed yet"
         },
         "plugins": {
           "search": {
@@ -9189,19 +9210,6 @@
             "builtIn": "Use built-in icons"
           }
         },
-        "PluginSkillMappingDialog": {
-          "agentSkillsProvider": "Shared agent skills",
-          "loadFailed": "Could not load skill installation settings.",
-          "saveFailed": "Could not update skill installation settings.",
-          "title": "Choose where skills are installed",
-          "description": "User skills are available across projects. Repository skills are copied only into a registered local project; SSH synchronization arrives in a later phase.",
-          "loading": "Loading skill settings…",
-          "noSkills": "Enable this plugin before configuring its skills.",
-          "userScope": "User profile",
-          "disabled": "Do not install",
-          "cancel": "Cancel",
-          "save": "Save"
-        },
         "PluginVmRecipeConsentPreview": {
           "create": "Create",
           "suspend": "Suspend",
@@ -9217,6 +9225,123 @@
           "worktree": "Runs only while a workspace is active.",
           "global": "Runs in the app without requiring an active workspace.",
           "shadows": "Replaces: {{value0}}"
+        },
+        "PluginMarketplaceBrowser": {
+          "loadFailed": "Could not load marketplace plugins.",
+          "refreshFailed": "Could not refresh marketplaces. Cached listings remain available.",
+          "previewFailed": "Could not prepare this plugin for review. Refresh the marketplace and try again.",
+          "installFailed": "Could not install this plugin. The reviewed source may have changed.",
+          "heading": "Marketplace",
+          "manageSources": "Manage sources",
+          "refreshing": "Refreshing…",
+          "refresh": "Refresh",
+          "loading": "Loading marketplace plugins…",
+          "searchLabel": "Search marketplace plugins",
+          "searchPlaceholder": "Search plugins, categories, or publishers",
+          "tryAgain": "Try again",
+          "noSources": "Add an official, community, or private Git marketplace to browse plugins.",
+          "addSource": "Add marketplace",
+          "noResults": "No marketplace plugins match this search.",
+          "empty": "The configured marketplaces do not list any plugins.",
+          "noInstalled": "No plugins installed.",
+          "noInstalledTitle": "No plugins installed",
+          "noSourcesTitle": "No marketplaces configured",
+          "noResultsTitle": "No matching plugins",
+          "clearSearch": "Clear search",
+          "emptyTitle": "Nothing listed yet"
+        },
+        "PluginMarketplaceListingRow": {
+          "official": "Official",
+          "bundled": "Bundled",
+          "installed": "Installed",
+          "marketplace": "{{value0}} · {{value1}}",
+          "blocked": "Blocked by Orca's safety list: {{value0}}",
+          "blockedAction": "Blocked",
+          "checkUpdate": "Check for update",
+          "installedAction": "Installed",
+          "review": "Review",
+          "noDescription": "No description provided.",
+          "install": "Install"
+        },
+        "PluginMarketplacePreviewDialog": {
+          "themes": "{{value0}} app themes",
+          "iconThemes": "{{value0}} icon themes",
+          "terminalThemes": "{{value0}} terminal themes",
+          "languagePacks": "{{value0}} language packs",
+          "commands": "{{value0}} commands",
+          "keybindings": "{{value0}} keyboard shortcuts",
+          "vmRecipes": "{{value0}} VM recipes",
+          "panels": "{{value0}} panels",
+          "events": "{{value0}} event subscriptions",
+          "worker": "Background worker",
+          "official": "Official",
+          "bundled": "Bundled",
+          "subtitle": "{{value0}} v{{value1}} · {{value2}}",
+          "source": "Plugin source",
+          "commit": "Pinned commit",
+          "marketplaceCommit": "Index commit",
+          "includes": "Includes",
+          "noContributions": "Manifest metadata only",
+          "capabilities": "Requested access",
+          "workerWarning": "Capabilities limit how this plugin uses Orca's API. Its worker still runs as a normal process on this computer with full access to your files, network, and other processes.",
+          "blocked": "Orca's safety list blocks this plugin: {{value0}}",
+          "current": "This exact plugin content is already installed.",
+          "cancel": "Cancel",
+          "update": "Update plugin",
+          "install": "Install plugin",
+          "provenance": "Reviewed source",
+          "close": "Close",
+          "upToDate": "Up to date",
+          "themesOne": "1 app theme",
+          "iconThemesOne": "1 icon theme",
+          "terminalThemesOne": "1 terminal theme",
+          "languagePacksOne": "1 language pack",
+          "commandsOne": "1 command",
+          "keybindingsOne": "1 keyboard shortcut",
+          "vmRecipesOne": "1 VM recipe",
+          "panelsOne": "1 panel",
+          "eventsOne": "1 event subscription",
+          "versionLine": "v{{value0}} · {{value1}}"
+        },
+        "PluginMarketplaceSourceDialog": {
+          "addFailed": "Could not add this marketplace. Check the Git URL, ref, and your Git credentials.",
+          "refreshFailed": "Could not refresh this marketplace. Its last valid cached index is still available.",
+          "removeFailed": "Could not remove this marketplace.",
+          "title": "Marketplace sources",
+          "description": "Marketplaces are pinned Git repositories. Orca uses your existing system Git credentials for private repositories.",
+          "urlLabel": "Git URL",
+          "urlDescription": "Use an HTTPS or SSH repository URL containing orca-marketplace.json.",
+          "refLabel": "Git ref",
+          "refDescription": "Choose a branch, tag, or commit. Every fetched index is recorded at an exact commit.",
+          "adding": "Adding…",
+          "add": "Add source",
+          "configured": "Configured sources",
+          "empty": "No marketplace sources configured.",
+          "owner": "Owner: {{value0}}",
+          "pinnedCommit": "Pinned at {{value0}}",
+          "stale": "Refresh failed. Browsing the last valid cached index.",
+          "refreshLabel": "Refresh {{value0}}",
+          "removeLabel": "Remove {{value0}}",
+          "done": "Done",
+          "urlPlaceholder": "https://git.example.com/team/plugins.git",
+          "official": "Official"
+        },
+        "PluginRollbackDialog": {
+          "title": "Roll back plugin?",
+          "description": "This deactivates {{value0}} and restores its previous immutable version. If that version requests different access or instructional content, Orca will require another review.",
+          "cancel": "Cancel",
+          "confirm": "Roll back plugin"
+        },
+        "PluginConsentProvenance": {
+          "official": "Official",
+          "bundled": "Bundled with Orca",
+          "local": "Local folder",
+          "community": "Community",
+          "source": "Source",
+          "sourceLabel": "Source",
+          "commit": "Pinned commit",
+          "localCommit": "Local folder — no commit",
+          "indexCommit": "Index commit"
         }
       },
       "right": {
@@ -13159,6 +13284,17 @@
         "searchLabels": "Filter labels…",
         "searchAssignee": "Filter assignee…",
         "back": "Back"
+      },
+      "pluginCatalog": {
+        "PluginCatalogLayout": {
+          "title": "Plugins",
+          "description": "Browse available plugins or manage the ones installed in Orca.",
+          "filter": "Plugin filter",
+          "all": "All",
+          "installed": "Installed",
+          "searchLabel": "Search plugins",
+          "searchPlaceholder": "Search plugins, categories, or publishers"
+        }
       }
     },
     "i18n": {
