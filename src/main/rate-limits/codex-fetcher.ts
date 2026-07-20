@@ -805,6 +805,16 @@ async function fetchViaRpc(options?: FetchCodexRateLimitsOptions): Promise<Provi
 const FIVE_HOUR_RE = /5h\s+limit[:\s]*(\d+)%/i
 const WEEKLY_RE = /weekly\s+limit[:\s]*(\d+)%/i
 const RESET_TEXT_RE = /resets?\s+(?:at\s+|in\s+)?(.+)/i
+// Why: Codex 0.144+ often answers the first /status with an async placeholder
+// ("refresh requested; run /status again shortly") before percent limits appear.
+const STATUS_REFRESH_PENDING_RE = /refresh requested|run\s+\/status\s+again/i
+const STATUS_RETRY_DELAY_MS = 750
+const MAX_STATUS_ATTEMPTS = 2
+
+function stripAnsi(output: string): string {
+  // eslint-disable-next-line no-control-regex -- intentional ANSI CSI strip for CLI parsing
+  return output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+}
 
 function parsePtyStatus(output: string): {
   session: RateLimitWindow | null
@@ -840,6 +850,20 @@ function parsePtyStatus(output: string): {
   return { session, weekly }
 }
 
+function describePtyStatusFailure(output: string): string {
+  const clean = stripAnsi(output)
+  const authError = extractCodexAuthError(clean)
+  if (authError) {
+    return authError
+  }
+  // Why: distinguish "CLI never answered" from "CLI answered but limits were
+  // still pending" so the status bar does not blame a false PTY hang.
+  if (STATUS_REFRESH_PENDING_RE.test(clean)) {
+    return 'Codex usage refresh still pending — try again shortly'
+  }
+  return withMacTailscaleDnsHint('PTY timeout', clean)
+}
+
 async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<ProviderRateLimits> {
   if (options?.signal?.aborted) {
     return abortedCodexRateLimitResult()
@@ -866,6 +890,8 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
     let output = ''
     let resolved = false
     let sentStatus = false
+    let statusAttempts = 0
+    let statusRetryTimer: ReturnType<typeof setTimeout> | null = null
     let settleTimer: ReturnType<typeof setTimeout> | null = null
     let timeout: ReturnType<typeof setTimeout> | null = null
 
@@ -882,11 +908,7 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
     })
     const termDisposables: { dispose: () => void }[] = [registerHiddenRateLimitPty(term)]
 
-    function settleAborted(): void {
-      if (resolved) {
-        return
-      }
-      resolved = true
+    function clearPtyTimers(): void {
       if (timeout) {
         clearTimeout(timeout)
         timeout = null
@@ -895,8 +917,40 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
         clearTimeout(settleTimer)
         settleTimer = null
       }
+      if (statusRetryTimer) {
+        clearTimeout(statusRetryTimer)
+        statusRetryTimer = null
+      }
+    }
+
+    function settleAborted(): void {
+      if (resolved) {
+        return
+      }
+      resolved = true
+      clearPtyTimers()
       cleanupHiddenRateLimitPty(term, termDisposables, { kill: true })
       resolve(abortedCodexRateLimitResult())
+    }
+
+    function requestStatus(): void {
+      statusAttempts += 1
+      term.write('/status\r')
+    }
+
+    function scheduleStatusRetry(): void {
+      if (resolved || statusRetryTimer || statusAttempts >= MAX_STATUS_ATTEMPTS) {
+        return
+      }
+      // Why: first /status often only queues a backend refresh; one delayed
+      // retry is enough for the second panel to include percent limits.
+      statusRetryTimer = setTimeout(() => {
+        statusRetryTimer = null
+        if (resolved || statusAttempts >= MAX_STATUS_ATTEMPTS) {
+          return
+        }
+        requestStatus()
+      }, STATUS_RETRY_DELAY_MS)
     }
 
     if (options?.signal) {
@@ -913,17 +967,14 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
     timeout = setTimeout(() => {
       if (!resolved) {
         resolved = true
-        if (settleTimer) {
-          clearTimeout(settleTimer)
-          settleTimer = null
-        }
+        clearPtyTimers()
         cleanupHiddenRateLimitPty(term, termDisposables, { kill: true })
         resolve({
           provider: 'codex',
           session: null,
           weekly: null,
           updatedAt: Date.now(),
-          error: extractCodexAuthError(output) ?? withMacTailscaleDnsHint('PTY timeout', output),
+          error: describePtyStatusFailure(output),
           status: 'error'
         })
       }
@@ -940,12 +991,24 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
       // Wait for prompt, then send /status
       if (!sentStatus && />\s*$/.test(data)) {
         sentStatus = true
-        term.write('/status\r')
+        requestStatus()
         return
       }
 
+      // Why: strip once so pending-refresh and percent-limit detection both
+      // survive ANSI-styled Codex TUI output (CodeRabbit: avoid raw-buffer match).
+      const clean = stripAnsi(output)
+
+      if (
+        sentStatus &&
+        statusAttempts < MAX_STATUS_ATTEMPTS &&
+        STATUS_REFRESH_PENDING_RE.test(clean)
+      ) {
+        scheduleStatusRetry()
+      }
+
       // Check if we have parseable output
-      if (sentStatus && !settleTimer && (FIVE_HOUR_RE.test(output) || WEEKLY_RE.test(output))) {
+      if (sentStatus && !settleTimer && (FIVE_HOUR_RE.test(clean) || WEEKLY_RE.test(clean))) {
         // Why: after status text is parseable the TUI may continue streaming
         // chunks; one settle timer is enough to let the panel finish flushing.
         settleTimer = setTimeout(() => {
@@ -954,15 +1017,12 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
             return
           }
           resolved = true
-          if (timeout) {
-            clearTimeout(timeout)
-            timeout = null
-          }
+          clearPtyTimers()
           cleanupHiddenRateLimitPty(term, termDisposables, { kill: true })
 
-          // eslint-disable-next-line no-control-regex
-          const clean = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
-          const { session, weekly } = parsePtyStatus(clean)
+          // Re-strip after the settle delay so trailing chunks are included.
+          const settledClean = stripAnsi(output)
+          const { session, weekly } = parsePtyStatus(settledClean)
 
           resolve({
             provider: 'codex',
@@ -972,7 +1032,7 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
             error:
               session || weekly
                 ? null
-                : withMacTailscaleDnsHint('Failed to parse CLI output', clean),
+                : withMacTailscaleDnsHint('Failed to parse CLI output', settledClean),
             status: session || weekly ? 'ok' : 'error'
           })
         }, 500)
@@ -984,18 +1044,10 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
 
     const onExitDisposable = term.onExit(() => {
       cleanupHiddenRateLimitPty(term, termDisposables, { kill: false })
-      if (settleTimer) {
-        clearTimeout(settleTimer)
-        settleTimer = null
-      }
       if (!resolved) {
         resolved = true
-        if (timeout) {
-          clearTimeout(timeout)
-          timeout = null
-        }
-        // eslint-disable-next-line no-control-regex
-        const clean = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+        clearPtyTimers()
+        const clean = stripAnsi(output)
         const { session, weekly } = parsePtyStatus(clean)
         resolve({
           provider: 'codex',
@@ -1006,7 +1058,9 @@ async function fetchViaPty(options?: FetchCodexRateLimitsOptions): Promise<Provi
             session || weekly
               ? null
               : (extractCodexAuthError(clean) ??
-                withMacTailscaleDnsHint('CLI exited before status was available', clean)),
+                (STATUS_REFRESH_PENDING_RE.test(clean)
+                  ? 'Codex usage refresh still pending — try again shortly'
+                  : withMacTailscaleDnsHint('CLI exited before status was available', clean))),
           status: session || weekly ? 'ok' : 'error'
         })
       }
