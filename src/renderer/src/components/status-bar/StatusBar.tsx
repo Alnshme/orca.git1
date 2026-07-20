@@ -40,7 +40,8 @@ import { selectFloatingWorkspaceHasUnread } from '../../store/selectors'
 import type {
   ClaudeRateLimitAccountsState,
   CodexRateLimitAccountsState,
-  GlobalSettings
+  GlobalSettings,
+  StatusBarItem
 } from '../../../../shared/types'
 import type {
   ProviderRateLimits,
@@ -55,8 +56,6 @@ import {
   formatResetCreditExpiry,
   getProviderUsageStatusLabel
 } from './tooltip'
-import { ClaudeIcon, GeminiIcon, MiniMaxIcon, OpenAIIcon, OpenCodeGoIcon } from './icons'
-import { AgentIcon } from '@/lib/agent-catalog'
 import { formatRateLimitWindowChipLabel } from '@/lib/window-label-formatter'
 import { useResetCountdownClock } from '@/hooks/useResetCountdownClock'
 import { markLiveCodexSessionsForRestart } from '@/lib/codex-session-restart'
@@ -66,6 +65,8 @@ import { getVisibleUsageProvider, isUsageEmptyState } from './status-bar-provide
 import { StatusBarUsageEmptyCta } from './StatusBarUsageEmptyCta'
 import { UsagePercentageDisplayChangeNotice } from './UsagePercentageDisplayChangeNotice'
 import { shouldOpenStatusBarContextMenu } from './status-bar-context-menu-policy'
+import { UsageSummaryMenuItems } from './UsageSummaryMenuItems'
+import { getUsageSummaryMenuRows } from './usage-summary-menu-model'
 import { TOGGLE_FLOATING_TERMINAL_EVENT } from '@/lib/floating-terminal'
 import { useShortcutLabel } from '@/hooks/useShortcutLabel'
 import { FloatingTerminalIconContextMenu } from '@/components/floating-terminal/FloatingTerminalIconContextMenu'
@@ -2004,6 +2005,23 @@ function StatusBarInner({ floatingTerminalOpen }: StatusBarProps): React.JSX.Ele
   const visibleAntigravity = getVisibleUsageProvider('antigravity', antigravity, usageSettings)
   const visibleMiniMax = getVisibleUsageProvider('minimax', minimax, usageSettings)
   const visibleGrok = getVisibleUsageProvider('grok', grok, usageSettings)
+  // Why: the context menu summarizes every *configured* provider — pinned or
+  // not — so the bar can stay minimal while right-click gives the full picture.
+  const usageSummaryRows = getUsageSummaryMenuRows({
+    rateLimits: {
+      claude,
+      codex,
+      gemini,
+      antigravity,
+      'opencode-go': opencodeGo,
+      kimi,
+      minimax,
+      grok
+    },
+    settings: usageSettings,
+    statusBarItems,
+    detectedAgentIds
+  })
   const showClaude =
     visibleClaude !== null &&
     statusBarItems.includes('claude') &&
@@ -2269,101 +2287,20 @@ function StatusBarInner({ floatingTerminalOpen }: StatusBarProps): React.JSX.Ele
             style={{ left: menuPoint.x, top: menuPoint.y }}
           />
         </DropdownMenuTrigger>
-        <DropdownMenuContent className="min-w-0 w-fit" sideOffset={0} align="start">
-          {isStatusBarItemAvailable('claude', detectedAgentIds) && (
-            <DropdownMenuCheckboxItem
-              checked={statusBarItems.includes('claude')}
-              onCheckedChange={() => {
-                recordFeatureInteraction('usage-tracking')
-                toggleStatusBarItem('claude')
-              }}
-            >
-              <ClaudeIcon size={14} />
-              {translate('auto.components.status.bar.StatusBar.3885eb74d8', 'Claude Usage')}
-            </DropdownMenuCheckboxItem>
-          )}
-          {isStatusBarItemAvailable('codex', detectedAgentIds) && (
-            <DropdownMenuCheckboxItem
-              checked={statusBarItems.includes('codex')}
-              onCheckedChange={() => {
-                recordFeatureInteraction('usage-tracking')
-                toggleStatusBarItem('codex')
-              }}
-            >
-              <OpenAIIcon size={14} />
-              {translate('auto.components.status.bar.StatusBar.c0909c686e', 'Codex Usage')}
-            </DropdownMenuCheckboxItem>
-          )}
-          {isStatusBarItemAvailable('gemini', detectedAgentIds) && (
-            <DropdownMenuCheckboxItem
-              checked={statusBarItems.includes('gemini')}
-              onCheckedChange={() => {
-                recordFeatureInteraction('usage-tracking')
-                toggleStatusBarItem('gemini')
-              }}
-            >
-              <GeminiIcon size={14} />
-              {translate('auto.components.status.bar.StatusBar.c1df0d67ec', 'Gemini Usage')}
-            </DropdownMenuCheckboxItem>
-          )}
-          {isStatusBarItemAvailable('antigravity', detectedAgentIds) && (
-            <DropdownMenuCheckboxItem
-              checked={statusBarItems.includes('antigravity')}
-              onCheckedChange={() => {
-                recordFeatureInteraction('usage-tracking')
-                toggleStatusBarItem('antigravity')
-              }}
-            >
-              <AgentIcon agent="antigravity" size={14} />
-              {translate(
-                'auto.components.status.bar.StatusBar.antigravityUsage',
-                'Antigravity Usage'
-              )}
-            </DropdownMenuCheckboxItem>
-          )}
-          <DropdownMenuCheckboxItem
-            checked={statusBarItems.includes('opencode-go')}
-            onCheckedChange={() => {
-              recordFeatureInteraction('usage-tracking')
-              toggleStatusBarItem('opencode-go')
-            }}
-          >
-            <OpenCodeGoIcon size={14} />
-            {translate('auto.components.status.bar.StatusBar.8c86cd77b0', 'OpenCode Go Usage')}
-          </DropdownMenuCheckboxItem>
-          {isStatusBarItemAvailable('kimi', detectedAgentIds) && (
-            <DropdownMenuCheckboxItem
-              checked={statusBarItems.includes('kimi')}
-              onCheckedChange={() => {
-                recordFeatureInteraction('usage-tracking')
-                toggleStatusBarItem('kimi')
-              }}
-            >
-              <AgentIcon agent="kimi" size={14} />
-              {translate('auto.components.status.bar.StatusBar.5e59007df4', 'Kimi Usage')}
-            </DropdownMenuCheckboxItem>
-          )}
-          <DropdownMenuCheckboxItem
-            checked={statusBarItems.includes('minimax')}
-            onCheckedChange={() => {
-              recordFeatureInteraction('usage-tracking')
-              toggleStatusBarItem('minimax')
-            }}
-          >
-            <MiniMaxIcon size={14} />
-            {translate('auto.components.status.bar.StatusBar.3bbf140864', 'MiniMax Usage')}
-          </DropdownMenuCheckboxItem>
-          {isStatusBarItemAvailable('grok', detectedAgentIds) && (
-            <DropdownMenuCheckboxItem
-              checked={statusBarItems.includes('grok')}
-              onCheckedChange={() => {
-                recordFeatureInteraction('usage-tracking')
-                toggleStatusBarItem('grok')
-              }}
-            >
-              <AgentIcon agent="grok" size={14} />
-              {translate('auto.components.status.bar.StatusBar.grokUsageMenu', 'Grok Usage')}
-            </DropdownMenuCheckboxItem>
+        <DropdownMenuContent className="min-w-[360px] w-fit" sideOffset={0} align="start">
+          {usageSummaryRows.length > 0 && (
+            <>
+              <UsageSummaryMenuItems
+                rows={usageSummaryRows}
+                onToggle={(providerId) => {
+                  recordFeatureInteraction('usage-tracking')
+                  toggleStatusBarItem(providerId as StatusBarItem)
+                }}
+                onRefresh={handleRefresh}
+                refreshing={isRefreshing || anyFetching}
+              />
+              <DropdownMenuSeparator />
+            </>
           )}
           <DropdownMenuCheckboxItem
             checked={statusBarItems.includes('ssh')}
