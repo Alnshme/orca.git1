@@ -22,6 +22,9 @@ export function I18nProvider({ children }: { children: ReactNode }): React.JSX.E
       return
     }
     requestedLocale.current = locale
+    // Why: :lang() CSS selectors and screen readers need <html lang> in sync
+    // with the active UI locale (including zh-TW CJK font stacks).
+    document.documentElement.lang = locale
     void i18n.changeLanguage(locale)
   }, [locale])
 

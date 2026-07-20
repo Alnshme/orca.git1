@@ -9,6 +9,8 @@ import { RateLimitService } from './service'
 import { fetchClaudeRateLimits, fetchManagedAccountUsage } from './claude-fetcher'
 import { fetchCodexRateLimits } from './codex-fetcher'
 import { fetchGeminiRateLimits } from './gemini-usage-fetcher'
+import { fetchAntigravityRateLimits } from './antigravity-usage-fetcher'
+import { readAntigravityCredentials } from './antigravity-credentials'
 import { fetchKimiRateLimits } from './kimi-fetcher'
 import { fetchMiniMaxRateLimits } from './minimax-fetcher'
 import { fetchGrokRateLimits } from './grok-fetcher'
@@ -27,6 +29,15 @@ vi.mock('./codex-fetcher', () => ({
 
 vi.mock('./gemini-usage-fetcher', () => ({
   fetchGeminiRateLimits: vi.fn()
+}))
+
+vi.mock('./antigravity-usage-fetcher', () => ({
+  fetchAntigravityRateLimits: vi.fn(),
+  probeAntigravityAuthConfigured: vi.fn((result: { status: string }) => result.status === 'ok')
+}))
+
+vi.mock('./antigravity-credentials', () => ({
+  readAntigravityCredentials: vi.fn(async () => ({ status: 'missing' as const }))
 }))
 
 vi.mock('./kimi-fetcher', () => ({
@@ -127,6 +138,9 @@ function unavailableProvider(
 function mockFreshBackgroundProviderFetches(): void {
   vi.mocked(fetchCodexRateLimits).mockImplementation(async () => okProvider('codex', 24))
   vi.mocked(fetchGeminiRateLimits).mockImplementation(async () => okProvider('gemini', 0))
+  vi.mocked(fetchAntigravityRateLimits).mockImplementation(async () =>
+    unavailableProvider('antigravity')
+  )
   vi.mocked(fetchOpenCodeGoRateLimits).mockImplementation(async () => okProvider('opencode-go', 0))
   vi.mocked(fetchKimiRateLimits).mockImplementation(async () => okProvider('kimi', 0))
   vi.mocked(fetchMiniMaxRateLimits).mockImplementation(async () => okProvider('minimax', 0))
@@ -173,6 +187,10 @@ describe('RateLimitService', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(fetchGeminiRateLimits).mockResolvedValue(okProvider('gemini', 0, Date.now()))
+    vi.mocked(fetchAntigravityRateLimits).mockResolvedValue(
+      unavailableProvider('antigravity', 'Antigravity login not found')
+    )
+    vi.mocked(readAntigravityCredentials).mockResolvedValue({ status: 'missing' })
     vi.mocked(fetchOpenCodeGoRateLimits).mockResolvedValue(okProvider('opencode-go', 0, Date.now()))
     vi.mocked(fetchKimiRateLimits).mockResolvedValue(okProvider('kimi', 0, Date.now()))
     vi.mocked(fetchMiniMaxRateLimits).mockResolvedValue(okProvider('minimax', 0, Date.now()))
@@ -1013,7 +1031,8 @@ describe('RateLimitService', () => {
       expect.objectContaining({
         authPreparation: undefined,
         allowPtyFallback: false,
-        allowUsagePanelSupplement: true,
+        // Why: Windows keeps usage-panel PTY supplements off (hidden PTY reliability).
+        allowUsagePanelSupplement: process.platform !== 'win32',
         signal: expect.any(AbortSignal)
       })
     )
@@ -1126,8 +1145,9 @@ describe('RateLimitService', () => {
           wslLinuxConfigDir: '/home/jin/.claude',
           stripAuthEnv: true
         }),
-        allowPtyFallback: true,
-        allowUsagePanelSupplement: true,
+        // Why: Claude PTY fallback and usage-panel supplements are off on win32.
+        allowPtyFallback: process.platform !== 'win32',
+        allowUsagePanelSupplement: process.platform !== 'win32',
         signal: expect.any(AbortSignal)
       })
     )
@@ -1155,7 +1175,8 @@ describe('RateLimitService', () => {
       expect.objectContaining({
         authPreparation: expect.objectContaining({ provenance: 'system' }),
         allowPtyFallback: false,
-        allowUsagePanelSupplement: true,
+        // Why: Windows keeps usage-panel PTY supplements off (hidden PTY reliability).
+        allowUsagePanelSupplement: process.platform !== 'win32',
         signal: expect.any(AbortSignal)
       })
     )
@@ -1173,7 +1194,8 @@ describe('RateLimitService', () => {
       expect.objectContaining({
         authPreparation: undefined,
         allowPtyFallback: false,
-        allowUsagePanelSupplement: true,
+        // Why: Windows keeps usage-panel PTY supplements off (hidden PTY reliability).
+        allowUsagePanelSupplement: process.platform !== 'win32',
         signal: expect.any(AbortSignal)
       })
     )
@@ -1201,7 +1223,8 @@ describe('RateLimitService', () => {
       expect.objectContaining({
         authPreparation: expect.objectContaining({ provenance: 'wsl:Ubuntu:system' }),
         allowPtyFallback: false,
-        allowUsagePanelSupplement: true,
+        // Why: Windows keeps usage-panel PTY supplements off (hidden PTY reliability).
+        allowUsagePanelSupplement: process.platform !== 'win32',
         signal: expect.any(AbortSignal)
       })
     )
@@ -1262,7 +1285,11 @@ describe('RateLimitService', () => {
     })
 
     expect(fetchClaudeRateLimits).toHaveBeenLastCalledWith(
-      expect.objectContaining({ allowPtyFallback: true, allowUsagePanelSupplement: true })
+      expect.objectContaining({
+        // Why: Claude PTY fallback is disabled on win32 in RateLimitService.
+        allowPtyFallback: process.platform !== 'win32',
+        allowUsagePanelSupplement: process.platform !== 'win32'
+      })
     )
 
     expect(service.getState().inactiveClaudeAccounts).not.toEqual(
@@ -1312,7 +1339,8 @@ describe('RateLimitService', () => {
     expect(fetchManagedAccountUsage).toHaveBeenCalledWith(
       account,
       expect.objectContaining({
-        allowUsagePanelSupplement: true,
+        // Why: Windows keeps usage-panel PTY supplements off (hidden PTY reliability).
+        allowUsagePanelSupplement: process.platform !== 'win32',
         signal: expect.any(AbortSignal)
       })
     )
@@ -1469,6 +1497,7 @@ describe('RateLimitService', () => {
     vi.mocked(fetchClaudeRateLimits).mockRejectedValueOnce(new Error('claude down'))
     vi.mocked(fetchCodexRateLimits).mockResolvedValueOnce(okProvider('codex', 20, Date.now()))
     vi.mocked(fetchGeminiRateLimits).mockRejectedValueOnce(new Error('gemini down'))
+    vi.mocked(fetchAntigravityRateLimits).mockResolvedValueOnce(okProvider('antigravity', 15))
     vi.mocked(fetchOpenCodeGoRateLimits).mockResolvedValueOnce(
       okProvider('opencode-go', 40, Date.now())
     )
@@ -1481,7 +1510,90 @@ describe('RateLimitService', () => {
     expect(state.codex?.status).toBe('ok')
     expect(state.gemini?.status).toBe('error')
     expect(state.gemini?.error).toBe('gemini down')
+    expect(state.antigravity?.status).toBe('ok')
+    expect(state.antigravity?.session?.usedPercent).toBe(15)
+    // Why: session-only snapshots must not invent four exhausted placeholder bars.
+    expect(state.antigravity?.buckets ?? []).toHaveLength(0)
     expect(state.opencodeGo?.status).toBe('ok')
+  })
+
+  it('fetches Antigravity independently of Gemini (no mirror)', async () => {
+    const service = new RateLimitService()
+    vi.mocked(fetchClaudeRateLimits).mockResolvedValueOnce(okProvider('claude', 10, Date.now()))
+    vi.mocked(fetchCodexRateLimits).mockResolvedValueOnce(okProvider('codex', 20, Date.now()))
+    vi.mocked(fetchGeminiRateLimits).mockResolvedValueOnce(okProvider('gemini', 90, Date.now()))
+    vi.mocked(fetchAntigravityRateLimits).mockResolvedValueOnce({
+      provider: 'antigravity',
+      session: {
+        usedPercent: 32,
+        windowMinutes: 300,
+        resetsAt: null,
+        resetDescription: null
+      },
+      weekly: {
+        usedPercent: 18,
+        windowMinutes: 10_080,
+        resetsAt: null,
+        resetDescription: null
+      },
+      buckets: [
+        {
+          name: 'Claude',
+          usedPercent: 32,
+          windowMinutes: 300,
+          resetsAt: null,
+          resetDescription: null
+        },
+        {
+          name: 'Claude W',
+          usedPercent: 18,
+          windowMinutes: 10_080,
+          resetsAt: null,
+          resetDescription: null
+        },
+        {
+          name: 'Gemini',
+          usedPercent: 58,
+          windowMinutes: 300,
+          resetsAt: null,
+          resetDescription: null
+        },
+        {
+          name: 'Gemini W',
+          usedPercent: 24,
+          windowMinutes: 10_080,
+          resetsAt: null,
+          resetDescription: null
+        }
+      ],
+      updatedAt: Date.now(),
+      error: null,
+      status: 'ok'
+    })
+    vi.mocked(readAntigravityCredentials).mockResolvedValueOnce({
+      status: 'ok',
+      credentials: {
+        accessToken: 'a',
+        refreshToken: 'r',
+        expiry: '2099-01-01T00:00:00Z'
+      }
+    })
+
+    await service.refresh()
+
+    const state = service.getState()
+    expect(state.gemini?.session?.usedPercent).toBe(90)
+    // Why: mock supplies session=32; buckets stay independent of Gemini's 90%.
+    expect(state.antigravity?.session?.usedPercent).toBe(32)
+    expect(state.antigravity?.buckets?.find((b) => b.name === 'Gemini')?.usedPercent).toBe(58)
+    expect(state.antigravity?.buckets?.map((b) => b.name)).toEqual([
+      'Claude',
+      'Claude W',
+      'Gemini',
+      'Gemini W'
+    ])
+    expect(state.antigravityAuthConfigured).toBe(true)
+    expect(fetchAntigravityRateLimits).toHaveBeenCalled()
   })
 
   it('discards stale data when a provider becomes unavailable', async () => {
