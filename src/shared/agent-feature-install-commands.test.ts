@@ -12,6 +12,24 @@ import {
 } from './agent-feature-install-commands'
 
 describe('agent feature skill commands', () => {
+  it('builds a global install command by default', () => {
+    expect(buildAgentFeatureSkillInstallCommand(['orca-cli'])).toBe(
+      'npx skills add https://github.com/stablyai/orca --skill orca-cli --global'
+    )
+  })
+
+  it('drops --global when installing locally', () => {
+    expect(buildAgentFeatureSkillInstallCommand(['orca-cli'], { global: false })).toBe(
+      'npx skills add https://github.com/stablyai/orca --skill orca-cli'
+    )
+  })
+
+  it('repeats --skill per name for multi-skill installs', () => {
+    expect(buildAgentFeatureSkillInstallCommand(['orca-cli', 'orchestration'])).toBe(
+      'npx skills add https://github.com/stablyai/orca --skill orca-cli --skill orchestration --global'
+    )
+  })
+
   it('builds single-skill update commands', () => {
     expect(buildAgentFeatureSkillUpdateCommand('orchestration')).toBe(
       'npx skills update orchestration --global'
@@ -23,6 +41,16 @@ describe('agent feature skill commands', () => {
       'npx skills update orca-cli --global'
     )
     expect(() => buildAgentFeatureSkillUpdateCommand('   ')).toThrow('A skill name is required.')
+  })
+
+  it('builds multi-skill update commands and honors --local', () => {
+    expect(buildAgentFeatureSkillUpdateCommand(['orca-cli', 'orchestration'])).toBe(
+      'npx skills update orca-cli orchestration --global'
+    )
+    expect(buildAgentFeatureSkillUpdateCommand(['orca-cli'], { global: false })).toBe(
+      'npx skills update orca-cli'
+    )
+    expect(() => buildAgentFeatureSkillUpdateCommand([])).toThrow('A skill name is required.')
   })
 
   it('exports single-skill update constants without changing install bundles', () => {

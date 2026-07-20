@@ -1,8 +1,14 @@
+import { EventEmitter } from 'node:events'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { guideModuleLoadMock, runtimeClientConstructorMock } = vi.hoisted(() => ({
+const { guideModuleLoadMock, runtimeClientConstructorMock, spawnMock } = vi.hoisted(() => ({
   guideModuleLoadMock: vi.fn(),
-  runtimeClientConstructorMock: vi.fn()
+  runtimeClientConstructorMock: vi.fn(),
+  spawnMock: vi.fn()
+}))
+
+vi.mock('node:child_process', () => ({
+  spawn: spawnMock
 }))
 
 vi.mock('./bundled-skill-guides.js', () => {
@@ -22,6 +28,15 @@ vi.mock('./bundled-skill-guides.js', () => {
         markdown: '# Alpha\n\nShort.\n',
         fullMarkdown: '# Alpha\n\nShort.\n\n## References\n\nFull.\n',
         aliases: ['legacy-alpha']
+      },
+      {
+        name: 'gamma',
+        description:
+          'Use when gamma work spans several sentences describing exactly how a ' +
+          'coding agent should decide whether gamma applies to the current task at hand.',
+        markdown: '# Gamma\n',
+        fullMarkdown: '# Gamma\n\n## References\n\nGamma reference.\n',
+        aliases: []
       }
     ]
   }
@@ -70,6 +85,7 @@ describe('orca skills CLI', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     runtimeClientConstructorMock.mockClear()
+    spawnMock.mockReset()
     process.exitCode = undefined
   })
 
@@ -101,9 +117,7 @@ describe('orca skills CLI', () => {
 
     await main(['skills', 'list'], '/tmp/repo')
 
-    expect(stdoutText(stdoutSpy)).toBe(
-      'alpha: Use when alpha work is needed.\nzeta: Use when zeta work spans lines.\n'
-    )
+    expect(stdoutText(stdoutSpy)).toBe('alpha\ngamma\nzeta\n')
     expect(runtimeClientConstructorMock).not.toHaveBeenCalled()
   })
 
@@ -133,6 +147,12 @@ describe('orca skills CLI', () => {
         {
           topics: [
             { name: 'alpha', description: 'Use when alpha work is needed.' },
+            {
+              name: 'gamma',
+              description:
+                'Use when gamma work spans several sentences describing exactly how a ' +
+                'coding agent should decide whether gamma applies to the current task at hand.'
+            },
             { name: 'zeta', description: 'Use when zeta work spans lines.' }
           ]
         },
@@ -176,7 +196,14 @@ describe('orca skills CLI', () => {
     expect(String(logSpy.mock.calls[1]?.[0])).toContain(
       'get                Print a version-matched skill guide'
     )
+    expect(String(logSpy.mock.calls[1]?.[0])).toContain(
+      'install            Install bundled Orca skills'
+    )
+    expect(String(logSpy.mock.calls[1]?.[0])).toContain(
+      'update             Update already-installed Orca skills'
+    )
     expect(String(logSpy.mock.calls[2]?.[0])).toContain('Skills:\n  skills list')
+    expect(String(logSpy.mock.calls[2]?.[0])).toContain('skills update')
     expect(runtimeClientConstructorMock).not.toHaveBeenCalled()
   })
 
@@ -187,12 +214,333 @@ describe('orca skills CLI', () => {
 
     expect(process.exitCode).toBe(1)
     expect(errorSpy).toHaveBeenCalledWith(
-      'Unknown skill topic "missing". Available topics: alpha, zeta'
+      'Unknown skill topic "missing". Available topics: alpha, gamma, zeta'
     )
     expect(runtimeClientConstructorMock).not.toHaveBeenCalled()
+  })
+
+  it('lists installable skills when no --skill/--all is given', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'install'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      [
+        'Choose one or more skills to install:',
+        '  alpha',
+        '  gamma',
+        '  zeta',
+        '',
+        'Usage: orca skills install --skill <name> [--skill <name> ...]',
+        '   or: orca skills install --all',
+        ''
+      ].join('\n')
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
+    expect(runtimeClientConstructorMock).not.toHaveBeenCalled()
+  })
+
+  it('gives install --json (no selection) a stable schema', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'install', '--json'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      `${JSON.stringify({ availableSkills: ['alpha', 'gamma', 'zeta'] }, null, 2)}\n`
+    )
+  })
+
+  it('rejects combining --all with --skill', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await main(['skills', 'install', '--all', '--skill', 'alpha'], '/tmp/repo')
+
+    expect(process.exitCode).toBe(1)
+    expect(errorSpy).toHaveBeenCalledWith('Use either --all or --skill, not both.')
+    expect(spawnMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects an unknown --skill name', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await main(['skills', 'install', '--skill', 'missing'], '/tmp/repo')
+
+    expect(process.exitCode).toBe(1)
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Unknown skill "missing". Available skills: alpha, gamma, zeta'
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects --json for a real (non-dry-run) install', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    await main(['skills', 'install', '--skill', 'alpha', '--json'], '/tmp/repo')
+
+    expect(process.exitCode).toBe(1)
+    expect(logSpy).toHaveBeenCalledWith(
+      JSON.stringify(
+        {
+          id: 'local',
+          ok: false,
+          error: {
+            code: 'invalid_argument',
+            message:
+              "orca skills install --json only supports --dry-run. Real installs stream npx's " +
+              "own output, which isn't JSON."
+          },
+          _meta: { runtimeId: null }
+        },
+        null,
+        2
+      )
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
+  })
+
+  it('prints the resolved install command without running it for --dry-run', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'install', '--skill', 'alpha', '--dry-run'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      'npx skills add https://github.com/stablyai/orca --skill alpha --global\n\n' +
+        'Rerun without --dry-run to install now.\n'
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
+  })
+
+  it('gives dry-run --json a stable schema', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'install', '--skill', 'legacy-alpha', '--dry-run', '--json'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      `${JSON.stringify(
+        {
+          command: 'npx skills add https://github.com/stablyai/orca --skill alpha --global',
+          skills: ['alpha'],
+          global: true,
+          executed: false
+        },
+        null,
+        2
+      )}\n`
+    )
+  })
+
+  it('drops --global for --local in the dry-run command and JSON', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'install', '--skill', 'alpha', '--local', '--dry-run'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      'npx skills add https://github.com/stablyai/orca --skill alpha\n\n' +
+        'Rerun without --dry-run to install now.\n'
+    )
+
+    stdoutSpy.mockClear()
+    await main(
+      ['skills', 'install', '--skill', 'alpha', '--local', '--dry-run', '--json'],
+      '/tmp/repo'
+    )
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      `${JSON.stringify(
+        {
+          command: 'npx skills add https://github.com/stablyai/orca --skill alpha',
+          skills: ['alpha'],
+          global: false,
+          executed: false
+        },
+        null,
+        2
+      )}\n`
+    )
+  })
+
+  it('runs npx without --global for --local', async () => {
+    const child = createFakeChild()
+    spawnMock.mockReturnValue(child)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    const resultPromise = main(['skills', 'install', '--skill', 'alpha', '--local'], '/tmp/repo')
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalled())
+    child.emit('exit', 0, null)
+    await resultPromise
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      'npx',
+      ['skills', 'add', 'https://github.com/stablyai/orca', '--skill', 'alpha'],
+      expect.objectContaining({ stdio: 'inherit' })
+    )
+  })
+
+  it('resolves a legacy topic alias to the canonical skill name for install', async () => {
+    const child = createFakeChild()
+    spawnMock.mockReturnValue(child)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    const resultPromise = main(['skills', 'install', '--skill', 'legacy-alpha'], '/tmp/repo')
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalled())
+    child.emit('exit', 0, null)
+    await resultPromise
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      'npx',
+      ['skills', 'add', 'https://github.com/stablyai/orca', '--skill', 'alpha', '--global'],
+      expect.objectContaining({ stdio: 'inherit' })
+    )
+  })
+
+  it('runs npx for --all and forwards its exit code', async () => {
+    const child = createFakeChild()
+    spawnMock.mockReturnValue(child)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    const resultPromise = main(['skills', 'install', '--all'], '/tmp/repo')
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalled())
+    child.emit('exit', 1, null)
+    await resultPromise
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      'npx',
+      [
+        'skills',
+        'add',
+        'https://github.com/stablyai/orca',
+        '--skill',
+        'alpha',
+        '--skill',
+        'gamma',
+        '--skill',
+        'zeta',
+        '--global'
+      ],
+      expect.objectContaining({ stdio: 'inherit' })
+    )
+    expect(process.exitCode).toBe(1)
+  })
+
+  it('propagates a spawn error as a nonzero exit', async () => {
+    const child = createFakeChild()
+    spawnMock.mockReturnValue(child)
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    const resultPromise = main(['skills', 'install', '--skill', 'alpha'], '/tmp/repo')
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalled())
+    child.emit('error', new Error('spawn npx ENOENT'))
+    await resultPromise
+
+    expect(process.exitCode).toBe(1)
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Could not run npx: spawn npx ENOENT. Install Node.js and ensure npx is on PATH.'
+    )
+  })
+
+  it('lists updatable skills when no --skill/--all is given', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'update'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      [
+        'Choose one or more skills to update:',
+        '  alpha',
+        '  gamma',
+        '  zeta',
+        '',
+        'Usage: orca skills update --skill <name> [--skill <name> ...]',
+        '   or: orca skills update --all',
+        ''
+      ].join('\n')
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
+  })
+
+  it('prints the resolved update command without running it for --dry-run', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(['skills', 'update', '--skill', 'legacy-alpha', '--dry-run'], '/tmp/repo')
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      'npx skills update alpha --global\n\nRerun without --dry-run to update now.\n'
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
+  })
+
+  it('drops --global for --local on update', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    await main(
+      ['skills', 'update', '--skill', 'alpha', '--local', '--dry-run', '--json'],
+      '/tmp/repo'
+    )
+
+    expect(stdoutText(stdoutSpy)).toBe(
+      `${JSON.stringify(
+        {
+          command: 'npx skills update alpha',
+          skills: ['alpha'],
+          global: false,
+          executed: false
+        },
+        null,
+        2
+      )}\n`
+    )
+  })
+
+  it('runs npx skills update for --all and forwards its exit code', async () => {
+    const child = createFakeChild()
+    spawnMock.mockReturnValue(child)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    const resultPromise = main(['skills', 'update', '--all'], '/tmp/repo')
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalled())
+    child.emit('exit', 2, null)
+    await resultPromise
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      'npx',
+      ['skills', 'update', 'alpha', 'gamma', 'zeta', '--global'],
+      expect.objectContaining({ stdio: 'inherit' })
+    )
+    expect(process.exitCode).toBe(2)
+  })
+
+  it('rejects --json for a real (non-dry-run) update', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    await main(['skills', 'update', '--skill', 'alpha', '--json'], '/tmp/repo')
+
+    expect(process.exitCode).toBe(1)
+    expect(logSpy).toHaveBeenCalledWith(
+      JSON.stringify(
+        {
+          id: 'local',
+          ok: false,
+          error: {
+            code: 'invalid_argument',
+            message:
+              "orca skills update --json only supports --dry-run. Real updates stream npx's " +
+              "own output, which isn't JSON."
+          },
+          _meta: { runtimeId: null }
+        },
+        null,
+        2
+      )
+    )
+    expect(spawnMock).not.toHaveBeenCalled()
   })
 })
 
 function stdoutText(spy: ReturnType<typeof vi.spyOn>): string {
   return spy.mock.calls.map((call) => String(call[0])).join('')
+}
+
+function createFakeChild(): EventEmitter {
+  return new EventEmitter()
 }
