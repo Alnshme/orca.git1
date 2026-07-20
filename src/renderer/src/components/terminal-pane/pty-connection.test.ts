@@ -942,6 +942,7 @@ describe('connectPanePty', () => {
     // are torn down, so each test absorbs its own async fallout.
     await flushAsyncTicks()
     vi.useRealTimers()
+    vi.restoreAllMocks()
     if (originalRequestAnimationFrame) {
       globalThis.requestAnimationFrame = originalRequestAnimationFrame
     } else {
