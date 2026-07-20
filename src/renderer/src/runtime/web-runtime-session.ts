@@ -656,6 +656,42 @@ export function closeWebRuntimeTerminal(ptyId: string | null | undefined): boole
   return true
 }
 
+export function closeWebRuntimeTerminalTab(args: {
+  environmentId: string
+  worktreeId: string
+  terminal: string
+}): boolean {
+  const environmentId = args.environmentId.trim()
+  if (!environmentId || !isWebRuntimeSessionActive(environmentId)) {
+    return false
+  }
+
+  // Why: a ready remote terminal handle is generation-bound; explicit tab
+  // closes must not authorize a mutable snapshot/tab id that may have rebound.
+  void window.api.runtimeEnvironments
+    .call({
+      selector: environmentId,
+      method: 'terminal.closeTab',
+      params: { terminal: args.terminal },
+      timeoutMs: 15_000
+    })
+    .then((response) => {
+      unwrapRuntimeRpcResult(response as RuntimeRpcResponse<{ close: RuntimeTerminalClose }>)
+    })
+    .catch(async (error) => {
+      console.warn(
+        '[web-runtime-session] failed to close terminal tab:',
+        error instanceof Error ? error.message : String(error)
+      )
+      const { acceptReplayedWebSessionTabsSnapshot } = await import('./web-session-tabs-sync')
+      // Why: the optimistic local prune may have targeted an obsolete handle;
+      // accept the host's unchanged snapshot so its live replacement reappears.
+      acceptReplayedWebSessionTabsSnapshot(environmentId, args.worktreeId)
+      await refreshWebRuntimeSessionTabsSnapshot(environmentId, args.worktreeId)
+    })
+  return true
+}
+
 // Why: pane geometry inside a tab (split ratios, expanded pane, pane titles) is
 // host-authoritative for remote-server tabs, so a local-only divider drag /
 // expand / pane-rename reverts on the next snapshot. Push the structure to the
