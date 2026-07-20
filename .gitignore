@@ -89,6 +89,7 @@ docs/**
 !docs/readme/**
 !docs/STYLEGUIDE.md
 !docs/mobile-terminal-shortcut-bar.md
+!docs/local-multi-host-test-modes.md
 !docs/reference/
 !docs/reference/git-compatibility.md
 !docs/reference/headless-linux-server.md

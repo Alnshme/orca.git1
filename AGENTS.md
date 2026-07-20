@@ -42,6 +42,10 @@ Orca targets macOS, Linux, and Windows. Keep all platform-dependent behavior beh
 
 All changes must consider the SSH use case. Don't assume local-only execution.
 
+## Testing Across Execution Hosts
+
+Bugs that only appear on a remote/SSH host are invisible when you only test locally. To reproduce Orca's host topologies (local, remote `runtime:` server, `ssh:` host, and combinations) on one machine, use `pnpm dev:mode <mode>` — see [`docs/local-multi-host-test-modes.md`](./docs/local-multi-host-test-modes.md).
+
 ## Git Binary Compatibility
 
 Orca runs the user's Git binary on native, WSL, and SSH hosts, which may all have different versions. Treat Git 2.25 as the core-workflow baseline and follow [`docs/reference/git-compatibility.md`](./docs/reference/git-compatibility.md).
