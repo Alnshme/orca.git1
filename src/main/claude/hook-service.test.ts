@@ -226,6 +226,7 @@ describe('ClaudeHookService.install', () => {
         )
         expect(script).toContain('%SystemRoot%\\System32\\curl.exe')
         expect(script).toContain('--data-urlencode "payload@-"')
+        expect(script).toContain('--data-urlencode "configDir=%CLAUDE_CONFIG_DIR%"')
         expect(script).toContain('/hook/claude')
         expect(script).not.toMatch(/Invoke-WebRequest/i)
       } finally {
@@ -234,6 +235,79 @@ describe('ClaudeHookService.install', () => {
       }
     }
   )
+})
+
+describe('ClaudeHookService.remove', () => {
+  // Why: remove() must be a strict no-op when Orca never installed anything —
+  // it must not create ~/.claude (or its settings.json), and it must not
+  // rewrite/reformat (or .bak-roll) a user settings file with no managed hooks.
+  it('does not create settings.json or the config dir when nothing was installed', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-noop-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const status = new ClaudeHookService().remove()
+      expect(status.state).toBe('not_installed')
+      expect(existsSync(join(tmpHome, '.claude'))).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('leaves a user settings file byte-identical when it holds no managed hooks', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-user-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const settingsPath = join(tmpHome, '.claude', 'settings.json')
+      mkdirSync(join(tmpHome, '.claude'), { recursive: true })
+      // Deliberately NOT Orca's serialization: tabs, no trailing newline.
+      const userContent = '{\n\t"env": {"AWS_REGION": "us-west-2"},\n\t"hooks": {}}'
+      writeFileSync(settingsPath, userContent)
+
+      const status = new ClaudeHookService().remove()
+
+      expect(status.state).toBe('not_installed')
+      expect(readFileSync(settingsPath, 'utf-8')).toBe(userContent)
+      expect(existsSync(`${settingsPath}.bak`)).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('removes managed hooks and keeps user entries when Orca did install', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-installed-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const settingsPath = join(tmpHome, '.claude', 'settings.json')
+      mkdirSync(join(tmpHome, '.claude'), { recursive: true })
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          hooks: { Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/user-hook' }] }] }
+        })
+      )
+      const service = new ClaudeHookService()
+      expect(service.install().state).toBe('installed')
+
+      const status = service.remove()
+
+      expect(status.state).toBe('not_installed')
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as {
+        hooks: Record<string, { hooks: { command: string }[] }[]>
+      }
+      const commands = Object.values(settings.hooks).flatMap((definitions) =>
+        definitions.flatMap((definition) => definition.hooks.map((hook) => hook.command))
+      )
+      expect(commands).toEqual(['/usr/local/bin/user-hook'])
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('ClaudeHookService.installRemote', () => {
@@ -278,6 +352,10 @@ describe('ClaudeHookService.installRemote', () => {
     expect(script).toContain('printf \'%s\' "$payload" | curl')
     expect(script).toContain('--data-urlencode "payload@-"')
     expect(script).not.toContain('--data-urlencode "payload=${payload}"')
+    // Why: the configDir field labels which CLAUDE_CONFIG_DIR flavor posted —
+    // the path string only, never the hook token.
+    expect(script).toContain('--data-urlencode "configDir=${CLAUDE_CONFIG_DIR}"')
+    expect(script).not.toContain('configDir=${ORCA_AGENT_HOOK_TOKEN}')
     expect(fs.modes.get('/home/dev/.orca/agent-hooks/claude-hook.sh')).toBe(0o755)
   })
 

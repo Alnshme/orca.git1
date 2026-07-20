@@ -533,7 +533,19 @@ export class HermesHookService {
     if (getPluginFilesState(pluginDir).managed) {
       rmSync(pluginDir, { recursive: true, force: true })
     }
-    writeConfigFile(configPath, disablePlugin(parsed.config))
+    // Why: no-op gate — rewrite config.yaml only when orca-status is actually in
+    // plugins.enabled, the sole key disablePlugin() would remove. Gating on the
+    // managed plugin files instead would still create a missing config.yaml (or
+    // reformat + .bak-roll a user file that never enabled orca-status) after the
+    // plugin dir is deleted. Plugin removal above stays independent. A malformed
+    // plugins.disabled must not mask an enabled orca-status, so check membership
+    // directly rather than via getConfigEnablement().
+    const enabledPlugins = isRecord(parsed.config.plugins)
+      ? asStringArray(parsed.config.plugins.enabled)
+      : null
+    if (enabledPlugins?.includes(HERMES_PLUGIN_NAME)) {
+      writeConfigFile(configPath, disablePlugin(parsed.config))
+    }
     return this.getStatus()
   }
 }

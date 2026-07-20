@@ -3,7 +3,7 @@ import type { AgentHookInstallState, AgentHookInstallStatus } from '../../shared
 import {
   buildWindowsAgentHookCurlPostCommand,
   readHooksJson,
-  writeHooksJson,
+  updateHooksJsonWithRetry,
   writeManagedScript
 } from '../agent-hooks/installer-utils'
 import {
@@ -72,7 +72,9 @@ function getManagedScript(
       // spaces); a PowerShell post on top of that meant two interpreter
       // startups per hook. The post runs inside the .cmd (cmd.exe context), so
       // curl works the same here as for the POSIX/Codex hooks.
-      buildWindowsAgentHookCurlPostCommand('claude'),
+      // Why: configDir identifies which CLAUDE_CONFIG_DIR flavor posted (path
+      // string only — never tokens); empty/absent means the default install.
+      buildWindowsAgentHookCurlPostCommand('claude', ['configDir=%CLAUDE_CONFIG_DIR%']),
       'exit /b 0',
       ...buildWindowsHookStdinDrainEpilogue(),
       ''
@@ -128,6 +130,10 @@ function getManagedScript(
     '  --data-urlencode "worktreeId=${ORCA_WORKTREE_ID}" \\',
     '  --data-urlencode "env=${ORCA_AGENT_HOOK_ENV}" \\',
     '  --data-urlencode "version=${ORCA_AGENT_HOOK_VERSION}" \\',
+    // Why: identifies which CLAUDE_CONFIG_DIR flavor posted (path string only —
+    // never tokens). Empty for default installs and ignored by the server;
+    // pre-update scripts that omit the field behave identically.
+    '  --data-urlencode "configDir=${CLAUDE_CONFIG_DIR}" \\',
     '  --data-urlencode "payload@-" >/dev/null 2>&1 || true',
     'exit 0',
     ''
@@ -206,16 +212,25 @@ export class ClaudeHookService {
     }
 
     const command = getManagedCommand(scriptPath)
-    const nextConfig = applyManagedHooks(
-      config,
-      command,
-      getManagedScriptFileName(this.options.settings)
-    )
     writeManagedScript(
       scriptPath,
       getManagedScript('local', { skipWhenDevinImportsClaude: this.options.agent === 'claude' })
     )
-    writeHooksJson(configPath, nextConfig)
+    // Why: settings.json is also rewritten by the CLI itself; the retry helper
+    // re-merges on concurrent change instead of clobbering it (last-writer-wins
+    // previously lost keys written between our read and our replace).
+    const updated = updateHooksJsonWithRetry(configPath, (current) =>
+      applyManagedHooks(current, command, getManagedScriptFileName(this.options.settings))
+    )
+    if (!updated) {
+      return {
+        agent: this.options.agent,
+        state: 'error',
+        configPath,
+        managedHooksPresent: false,
+        detail: `Could not parse ${this.options.displayName} settings.json`
+      }
+    }
     return this.getStatus()
   }
 
@@ -299,15 +314,30 @@ export class ClaudeHookService {
         detail: `Could not parse ${this.options.displayName} settings.json`
       }
     }
-    const { config: nextConfig, changed } = removeManagedHooks(
-      config,
-      getManagedScriptFileName(this.options.settings)
-    )
-    if (changed) {
-      writeHooksJson(configPath, nextConfig)
-    }
+    // Why: same stale-check as install() — a concurrent CLI settings write
+    // between our read and replace must be re-merged, not overwritten. The
+    // null return keeps the no-op guarantee: nothing managed present means no
+    // write at all (no file/dir creation, no reformat, no .bak roll).
+    updateHooksJsonWithRetry(configPath, (current) => {
+      const { config: next, changed } = removeManagedHooks(
+        current,
+        getManagedScriptFileName(this.options.settings)
+      )
+      return changed ? next : null
+    })
     return this.getStatus()
   }
 }
 
 export const claudeHookService = new ClaudeHookService()
+
+/** Service for a discovered `~/.claude-<name>` / `~/.claude.<name>` config
+ *  dir. Same agent id and shared claude-hook script — these dirs run genuine
+ *  claude posting to /hook/claude; only the settings.json location differs. */
+export function createClaudeConfigDirHookService(configDirName: string): ClaudeHookService {
+  return new ClaudeHookService({
+    agent: 'claude',
+    displayName: 'Claude',
+    settings: { configDirName, scriptBaseName: 'claude-hook' }
+  })
+}

@@ -3076,7 +3076,10 @@ export function useIpcEvents(): void {
         interrupted: data.interrupted,
         // Why: same trap as interactivePrompt — this rebuild is a field
         // whitelist, so the subagent child rows vanish if omitted here.
-        subagents: data.subagents
+        subagents: data.subagents,
+        // Why: same whitelist trap — dropping it here would lose the
+        // "Claude · <flavor>" sidebar label for non-default config dirs.
+        configDir: data.configDir
       })
       if (!payload) {
         return 'dropped'
