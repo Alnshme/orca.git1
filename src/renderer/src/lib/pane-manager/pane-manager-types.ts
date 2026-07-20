@@ -59,6 +59,7 @@ export type PaneManagerOptions = {
   onExternalPaneDrop?: PaneExternalDropHandler
   terminalOptions?: (paneId: number) => Partial<ITerminalOptions>
   terminalTuiScrollSensitivity?: () => number | undefined
+  terminalTuiScrollGlide?: () => 'off' | 'subtle' | 'medium' | undefined
   onLinkClick?: (event: MouseEvent | undefined, url: string) => void
   formatLinkTooltip?: (
     url: string,
@@ -132,6 +133,7 @@ export type ManagedPaneInternal = {
   xtermContainer: HTMLElement
   linkTooltip: HTMLElement
   terminalTuiScrollSensitivity?: () => number | undefined
+  terminalTuiScrollGlide?: () => 'off' | 'subtle' | 'medium' | undefined
   terminalGpuAcceleration: GlobalSettings['terminalGpuAcceleration']
   gpuRenderingEnabled: boolean
   webglAttachmentDeferred: boolean

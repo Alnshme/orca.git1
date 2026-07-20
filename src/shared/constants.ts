@@ -224,6 +224,9 @@ export function getDefaultSettings(homedir: string): GlobalSettings {
     terminalFastScrollSensitivity: 5,
     terminalTuiScrollSensitivity: 1,
     terminalTuiScrollSensitivityDefaultedToOne: true,
+    // Why: subtle visual lag on fullscreen TUI wheel so trackpad flicks feel
+    // less row-snapped without inventing app buffer motion.
+    terminalTuiScrollGlide: 'subtle',
     // Why: "auto" should use WebGL when supported while keeping DOM fallback
     // for renderer failures and Linux software/unknown GPU renderers.
     terminalGpuAcceleration: 'auto',
