@@ -31166,6 +31166,27 @@ describe('OrcaRuntimeService', () => {
     expect(restoreRuntime).toHaveBeenCalledWith(TEST_WORKTREE_PATH, undefined)
   })
 
+  it('requires explicit force for runtime worktree removal with submodules', async () => {
+    const runtime = createWorktreeRemovalRuntime()
+    vi.mocked(getEffectiveHooks).mockReturnValue(null)
+    const gitSpy = vi.spyOn(gitRunner, 'gitExecFileAsync')
+    vi.mocked(removeWorktree).mockRejectedValue(
+      Object.assign(new Error('Command failed: git worktree remove'), {
+        stderr: 'fatal: working trees containing submodules cannot be moved or removed'
+      })
+    )
+
+    await expect(runtime.removeManagedWorktree(TEST_WORKTREE_ID)).rejects.toThrow(
+      'Worktree contains submodule work that may exist only in this workspace.'
+    )
+
+    expect(removeWorktree).toHaveBeenCalledTimes(1)
+    expect(gitSpy).not.toHaveBeenCalledWith(
+      expect.arrayContaining(['submodule']),
+      expect.anything()
+    )
+  })
+
   it('restores runtime watchers when CLI worktree deletion fails after teardown', async () => {
     const runtime = createWorktreeRemovalRuntime()
     vi.mocked(getEffectiveHooks).mockReturnValue(null)
