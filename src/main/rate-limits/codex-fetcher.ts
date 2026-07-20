@@ -3,6 +3,7 @@ paths together in one file makes it easier to audit the protocol/parsing
 differences and ensure account-scoped env handling stays identical. */
 import type {
   CodexRateLimitResetOutcome,
+  ExtraUsageBalance,
   ProviderRateLimits,
   RateLimitWindow
 } from '../../shared/rate-limit-types'
@@ -73,9 +74,18 @@ type RateLimitResetCredits = {
   }[]
 }
 
+// Codex's pay-as-you-go credit balance, reported alongside the rate windows.
+// `balance` is a plain credit count (string), not a currency amount.
+type RpcCredits = {
+  hasCredits?: boolean
+  unlimited?: boolean
+  balance?: string | number
+}
+
 type RpcRateLimitsResult = {
   primary?: RpcRateWindow
   secondary?: RpcRateWindow
+  credits?: RpcCredits | null
 }
 
 // Why: the Codex app-server wraps rate limit data inside a `rateLimits` key.
@@ -494,6 +504,29 @@ function mapRpcWindow(
   }
 }
 
+// Codex credits are a unitless count, not currency. Only surface the balance
+// when the account actually has credits (or unlimited) so accounts that never
+// bought any don't get an empty "0 credits" row.
+function mapCodexCredits(raw: RpcCredits | null | undefined): ExtraUsageBalance | null {
+  if (!raw || (raw.hasCredits !== true && raw.unlimited !== true)) {
+    return null
+  }
+  const parsed = typeof raw.balance === 'string' ? Number(raw.balance) : raw.balance
+  const balance = typeof parsed === 'number' && Number.isFinite(parsed) ? Math.max(0, parsed) : 0
+  return {
+    balance,
+    unit: 'credits',
+    unlimited: raw.unlimited === true,
+    currencyCode: 'USD',
+    enabled: raw.hasCredits === true || raw.unlimited === true,
+    disabledReason: null,
+    spent: null,
+    spendLimit: null,
+    spentPercent: null,
+    resetsAt: null
+  }
+}
+
 function mapBackendUsageWindow(
   raw: BackendRateLimitWindow | null | undefined,
   fallbackWindowMinutes: number
@@ -733,6 +766,7 @@ async function fetchViaRpc(options?: FetchCodexRateLimitsOptions): Promise<Provi
             const rateLimitResetCredits = mapRpcRateLimitResetCredits(
               wrapper?.rateLimitResetCredits
             )
+            const extraUsage = mapCodexCredits(result?.credits)
 
             settle(
               {
@@ -740,6 +774,7 @@ async function fetchViaRpc(options?: FetchCodexRateLimitsOptions): Promise<Provi
                 session,
                 weekly,
                 ...(rateLimitResetCredits !== undefined ? { rateLimitResetCredits } : {}),
+                ...(extraUsage ? { extraUsage } : {}),
                 updatedAt: Date.now(),
                 error: null,
                 status: 'ok'
