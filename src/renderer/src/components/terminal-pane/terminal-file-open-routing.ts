@@ -170,12 +170,13 @@ export function openDetectedFilePath(
       activateAndRevealWorktree(worktreeId)
     }
 
+    const language = detectLanguage(filePath)
     store.openFile(
       {
         filePath,
         relativePath,
         worktreeId: worktreeId || '',
-        language: detectLanguage(filePath),
+        language,
         mode: 'edit',
         runtimeEnvironmentId
       },
@@ -183,6 +184,12 @@ export function openDetectedFilePath(
     )
 
     if (line !== null) {
+      const openedStore = useAppStore.getState()
+      const fileId = openedStore.activeFileIdByWorktree[worktreeId] ?? filePath
+      if (language === 'markdown') {
+        // Why: rich Markdown has no line-based reveal consumer; line links must mount Monaco.
+        openedStore.setMarkdownViewMode(fileId, 'source')
+      }
       const targetColumn = column ?? 1
       store.setPendingEditorReveal(null)
       schedulePendingEditorReveal(() => {
@@ -191,6 +198,7 @@ export function openDetectedFilePath(
         }
         store.setPendingEditorReveal({
           filePath,
+          fileId,
           line,
           column: targetColumn,
           matchLength: 0
