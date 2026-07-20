@@ -45,8 +45,10 @@ describe('managed-hook local filesystem', () => {
     expect(files.filter((path) => path.endsWith('.tmp'))).toEqual([])
     const scripts = files.filter((path) => path.includes(join('.orca', 'agent-hooks')))
     expect(scripts.length).toBeGreaterThanOrEqual(10)
-    for (const script of scripts) {
-      expect((await stat(script)).mode & 0o777).toBe(0o755)
+    if (process.platform !== 'win32') {
+      for (const script of scripts) {
+        expect((await stat(script)).mode & 0o777).toBe(0o755)
+      }
     }
   })
 

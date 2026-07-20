@@ -1131,8 +1131,10 @@ export class SshConnection {
       // Why: the relay uses the negotiated server key to isolate shared-home
       // install locks without comparing PIDs from an unrelated SSH host.
       config.hostVerifier = (key: Buffer): boolean => {
-        const digest = createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
-        this.hostKeyFingerprint = `SHA256:${digest}`
+        if (!this.disposed && connectGeneration === this.connectGeneration) {
+          const digest = createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
+          this.hostKeyFingerprint = `SHA256:${digest}`
+        }
         return true
       }
 

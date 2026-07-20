@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const originalPlatform = process.platform
+const originalGetuidDescriptor = Object.getOwnPropertyDescriptor(process, 'getuid')
 
 type LinuxIdentityFixture = {
   hostToken?: string
@@ -11,9 +12,10 @@ type LinuxIdentityFixture = {
 
 async function loadLinuxIdentity(fixture: LinuxIdentityFixture) {
   Object.defineProperty(process, 'platform', { configurable: true, value: 'linux' })
+  Object.defineProperty(process, 'getuid', { configurable: true, value: () => 1000 })
   const statFields = ['S', ...Array.from({ length: 18 }, () => '0'), '4242']
   const readFile = vi.fn(async (path: string | URL) => {
-    if (String(path).endsWith('/host-id') && fixture.hostToken) {
+    if (String(path).endsWith('host-id') && fixture.hostToken) {
       return fixture.hostToken
     }
     switch (String(path)) {
@@ -47,7 +49,7 @@ async function loadLinuxIdentity(fixture: LinuxIdentityFixture) {
     }
   })
   const lstat = vi.fn(async (path: string | URL) => {
-    const isToken = String(path).endsWith('/host-id')
+    const isToken = String(path).endsWith('host-id')
     return {
       isDirectory: () => !isToken,
       isFile: () => isToken,
@@ -67,6 +69,11 @@ async function loadLinuxIdentity(fixture: LinuxIdentityFixture) {
 
 afterEach(() => {
   Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform })
+  if (originalGetuidDescriptor) {
+    Object.defineProperty(process, 'getuid', originalGetuidDescriptor)
+  } else {
+    Reflect.deleteProperty(process, 'getuid')
+  }
   vi.unstubAllEnvs()
   vi.doUnmock('node:fs/promises')
   vi.resetModules()

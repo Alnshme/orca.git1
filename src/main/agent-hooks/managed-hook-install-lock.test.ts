@@ -20,12 +20,22 @@ import { withManagedHookInstallLock } from './managed-hook-install-lock'
 const tempHomes: string[] = []
 const STALE_TOKEN = '00000000-0000-4000-8000-000000000000'
 const STALE_CLAIM_TOKEN = '11111111-1111-4111-8111-111111111111'
-const fsFailure = vi.hoisted(() => ({ canonicalUnlinkPath: null as string | null }))
+const fsFailure = vi.hoisted(() => ({
+  canonicalUnlinkPath: null as string | null,
+  contendWithoutLock: null as (() => void) | null
+}))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
-  const original = await importOriginal<{ unlink: typeof unlink }>()
+  const original = await importOriginal<{ link: typeof link; unlink: typeof unlink }>()
   return {
     ...original,
+    link: async (...args: Parameters<typeof original.link>) => {
+      if (fsFailure.contendWithoutLock && String(args[1]).endsWith('managed-hook-install.lock')) {
+        fsFailure.contendWithoutLock()
+        throw Object.assign(new Error('injected publication contention'), { code: 'EEXIST' })
+      }
+      await original.link(...args)
+    },
     unlink: async (path: Parameters<typeof original.unlink>[0]) => {
       if (String(path) === fsFailure.canonicalUnlinkPath) {
         fsFailure.canonicalUnlinkPath = null
@@ -73,12 +83,27 @@ async function createOwnedLock(
 
 afterEach(async () => {
   fsFailure.canonicalUnlinkPath = null
+  fsFailure.contendWithoutLock = null
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   await Promise.all(tempHomes.splice(0).map((home) => rm(home, { recursive: true, force: true })))
 })
 
 describe.skipIf(process.platform === 'win32')('withManagedHookInstallLock', () => {
+  it('enforces the deadline when publication contention observes a missing lock', async () => {
+    const home = await createTempHome()
+    const controller = new AbortController()
+    const run = vi.fn()
+    let now = 0
+    fsFailure.contendWithoutLock = () => controller.abort()
+    vi.spyOn(Date, 'now').mockImplementation(() => (now += 10_000))
+
+    await expect(withManagedHookInstallLock(home, controller.signal, run)).rejects.toThrow(
+      'Timed out waiting for another managed-hook install to finish'
+    )
+    expect(run).not.toHaveBeenCalled()
+  })
+
   it('serializes installers across relay runtime instances', async () => {
     const home = await createTempHome()
     let releaseFirst!: () => void

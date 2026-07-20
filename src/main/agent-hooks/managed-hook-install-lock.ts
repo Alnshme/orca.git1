@@ -73,47 +73,49 @@ async function acquireInstallLock(
     }
 
     const state = await inspectManagedHookLock(lockPath)
-    if (state.kind === 'missing') {
-      continue
-    }
     if (state.kind === 'unknown') {
       // Why: unverifiable legacy locks cannot be stolen safely; hooks are best-effort,
       // so fail fast instead of adding a recurring connection timeout.
       throw new Error('Managed-hook install lock has an unverifiable owner')
     }
-    if (state.owner.hostIdentity !== hostIdentity) {
+    if (state.kind === 'owned' && state.owner.hostIdentity !== hostIdentity) {
       // Why: homes can be shared across SSH hosts, whose PID namespaces are unrelated.
       throw new Error('Managed-hook install lock belongs to another host')
     }
 
-    const currentIdentity = await readManagedHookProcessIdentity(state.owner.pid)
-    if (currentIdentity === undefined) {
-      throw new Error('Could not verify the managed-hook lock owner process')
-    }
-    const abandonedOwnLock =
-      state.owner.pid === process.pid &&
-      currentIdentity === processIdentity &&
-      !isManagedHookLockOwnerActive(state.owner.token)
-    if (
-      currentIdentity === null ||
-      currentIdentity !== state.owner.processIdentity ||
-      abandonedOwnLock
-    ) {
-      const removal = await removeManagedHookLock(
-        lockPath,
-        lockParent,
-        state.owner,
-        hostIdentity,
-        processIdentity
-      )
-      if (removal === 'removed') {
-        continue
+    if (state.kind === 'owned') {
+      const currentIdentity = await readManagedHookProcessIdentity(state.owner.pid)
+      if (currentIdentity === undefined) {
+        throw new Error('Could not verify the managed-hook lock owner process')
       }
-      if (removal === 'foreign') {
-        throw new Error('Managed-hook install lock recovery belongs to another host')
-      }
-      if (removal === 'unverifiable') {
-        throw new Error('Managed-hook install lock has an unverifiable recovery claim')
+      const abandonedOwnLock =
+        state.owner.pid === process.pid &&
+        currentIdentity === processIdentity &&
+        !isManagedHookLockOwnerActive(state.owner.token)
+      if (
+        currentIdentity === null ||
+        currentIdentity !== state.owner.processIdentity ||
+        abandonedOwnLock
+      ) {
+        const removal = await removeManagedHookLock(
+          lockPath,
+          lockParent,
+          state.owner,
+          hostIdentity,
+          processIdentity
+        )
+        if (removal === 'removed') {
+          if (Date.now() >= deadline) {
+            throw new Error('Timed out waiting for another managed-hook install to finish')
+          }
+          continue
+        }
+        if (removal === 'foreign') {
+          throw new Error('Managed-hook install lock recovery belongs to another host')
+        }
+        if (removal === 'unverifiable') {
+          throw new Error('Managed-hook install lock has an unverifiable recovery claim')
+        }
       }
     }
     if (Date.now() >= deadline) {
