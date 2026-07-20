@@ -452,6 +452,7 @@ export type RuntimeTerminalListResult = {
 export type RuntimeTerminalShow = RuntimeTerminalSummary & {
   paneRuntimeId: number
   ptyId: string | null
+  backend: 'orca' | 'herdr'
   rendererGraphEpoch: number
 }
 
