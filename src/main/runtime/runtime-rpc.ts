@@ -394,7 +394,7 @@ const MOBILE_RPC_METHOD_ALLOWLIST = new Set([
 
 // Why: single classifier for long-poll requests (handlers that block on an external event), shared by counter/abort/keepalive. See §3.1.
 function isLongPollRequest(request: RpcRequest): boolean {
-  if (request.method === 'terminal.wait') {
+  if (request.method === 'terminal.wait' || request.method === 'accounts.pollAdd') {
     return true
   }
   if (request.method === 'orchestration.check') {
