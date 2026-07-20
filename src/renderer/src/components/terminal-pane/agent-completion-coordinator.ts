@@ -61,6 +61,12 @@ const PENDING_TITLE_TTL_MS = Math.max(2_000, INSPECTION_TIMEOUT_MS + 500)
 const PENDING_TITLE_MAX_TTL_MS = Math.max(30_000, PENDING_TITLE_TTL_MS)
 const COMPLETION_REPLAY_GUARD_MS = 1_000
 const HOOK_DONE_QUIET_MS = 1_500
+// Why: a hook 'done' that fires while the agent still owns a running child
+// process is an intermediate turn boundary (e.g. Codex emits Stop between
+// responses while a tool keeps running). Only trust a child-process reading
+// this recent when deciding to defer the completion, so a stale sample can't
+// hold a genuinely finished turn's notification forever (#9333).
+const HOOK_DONE_ACTIVE_CHILD_FRESHNESS_MS = 2_500
 // Why: Codex fires its PermissionRequest hook at the human-input boundary before
 // the approval decision, so under "Approve for me" the review agent approves and
 // Codex resumes almost immediately. Debounce the OS attention notification behind
@@ -135,6 +141,11 @@ export function createAgentCompletionCoordinator(
   // long delay (scheduleNextPoll otherwise no-ops while a timer is pending).
   let pollTimerTier: PollCadenceTier | null = null
   let lastPaneActivityAt = 0
+  // Why: last child-process reading from process inspection, used to keep a
+  // pending hook 'done' from firing while the agent is still running a tool
+  // (#9333). Timestamped so only a fresh reading defers the completion.
+  let lastInspectionHadChildProcesses = false
+  let lastInspectionChildProcessesAt = 0
 
   function clearPollTimer(): void {
     if (pollTimer === null) {
@@ -160,6 +171,13 @@ export function createAgentCompletionCoordinator(
     }
     pendingHookDoneTitle = null
     pendingHookDonePayload = null
+  }
+
+  function recentInspectionShowsActiveChild(): boolean {
+    return (
+      lastInspectionHadChildProcesses &&
+      Date.now() - lastInspectionChildProcessesAt <= HOOK_DONE_ACTIVE_CHILD_FRESHNESS_MS
+    )
   }
 
   function clearPendingCodexAttention(): void {
@@ -393,6 +411,15 @@ export function createAgentCompletionCoordinator(
       pendingHookDoneTitle = null
       pendingHookDonePayload = null
       if (pendingTitle) {
+        if (pendingPayload && recentInspectionShowsActiveChild()) {
+          // Why: the agent still owns a running child process, so this 'done'
+          // is an intermediate turn boundary (e.g. Codex executing a tool
+          // between responses), not the end of the user request. Re-arm the
+          // quiet window instead of firing a premature completion; it settles
+          // once the agent is genuinely idle or resumed work cancels it (#9333).
+          scheduleHookDoneCompletion(pendingTitle, pendingPayload)
+          return
+        }
         const hookIdentity = pendingPayload ? hookCompletionIdentity(pendingPayload) : null
         dispatchCompletion('hook', pendingTitle, {
           quietedHookDone: true,
@@ -505,6 +532,8 @@ export function createAgentCompletionCoordinator(
 
   function handleProcessInspectionResult(result: RuntimeTerminalProcessInspection): boolean {
     consecutiveInspectionErrors = 0
+    lastInspectionHadChildProcesses = result.hasChildProcesses === true
+    lastInspectionChildProcessesAt = Date.now()
     const recognized = recognizeAgentProcess(result.foregroundProcess)
     if (recognized) {
       handleRecognizedProcess(recognized)
