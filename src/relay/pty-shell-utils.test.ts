@@ -9,6 +9,7 @@ vi.mock('child_process', () => ({
 }))
 
 import { resetProcessTableSnapshotForTests } from '../shared/process-table-snapshot'
+import { resetProcessExecutablePathCacheForTests } from '../shared/process-executable-recognition'
 import {
   getForegroundProcessName,
   isProcessAlive,
@@ -50,6 +51,7 @@ async function withProcessPlatform<T>(
 beforeEach(() => {
   execFileMock.mockReset()
   resetProcessTableSnapshotForTests()
+  resetProcessExecutablePathCacheForTests()
 })
 
 describe('isProcessAlive', () => {
@@ -266,6 +268,62 @@ describe('getForegroundProcessName', () => {
       })
 
       await expect(getForegroundProcessName(100, 'node')).resolves.toBe('node')
+    })
+  })
+
+  it('recognizes a renamed SSH relay agent binary via its executable image', async () => {
+    // The shell reports a bash foreground, but a renamed/forked agent binary
+    // ('my-cli') holds the terminal foreground; its executable image resolves it.
+    await withProcessPlatform('darwin', async () => {
+      mockExecFile((command, args) => {
+        if (args[0] === '-axo') {
+          return {
+            stdout: ['100 99 Ss   bash -l', '101 100 S+   my-cli --serve'].join('\n')
+          }
+        }
+        if (command === 'lsof') {
+          return { stdout: 'p101\nn/Users/dev/.local/bin/grok' }
+        }
+        return new Error('unexpected command')
+      })
+
+      await expect(getForegroundProcessName(100, 'bash')).resolves.toBe('grok')
+    })
+  })
+
+  it('does not fork lsof when an SSH relay descendant is recognized by command line', async () => {
+    await withProcessPlatform('darwin', async () => {
+      mockExecFile((command, args) => {
+        if (args[0] === '-axo') {
+          return {
+            stdout: ['100 99 Ss   bash -l', '101 100 S+   grok --serve'].join('\n')
+          }
+        }
+        return new Error(`unexpected command ${command}`)
+      })
+
+      await expect(getForegroundProcessName(100, 'bash')).resolves.toBe('grok')
+      expect(execFileMock.mock.calls.some((call) => call[0] === 'lsof')).toBe(false)
+    })
+  })
+
+  it('confirmation reads bypass the cached process table with a fresh scan', async () => {
+    await withProcessPlatform('linux', async () => {
+      let table = ['100 99 Ss   bash -l', '101 100 S+   node /home/dev/.local/bin/codex'].join('\n')
+      mockExecFile((_command, args) => {
+        if (args[0] === '-axo') {
+          return { stdout: table }
+        }
+        return new Error('unexpected command')
+      })
+
+      // Prime the shared <=500ms snapshot cache with codex as the foreground.
+      await expect(getForegroundProcessName(100, 'bash')).resolves.toBe('codex')
+
+      // The foreground changed to grok; a cached read would still report codex,
+      // but a fresh confirmation scan must see the new identity.
+      table = ['100 99 Ss   bash -l', '101 100 S+   node /home/dev/.local/bin/grok'].join('\n')
+      await expect(getForegroundProcessName(100, 'bash', { fresh: true })).resolves.toBe('grok')
     })
   })
 

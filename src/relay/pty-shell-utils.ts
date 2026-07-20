@@ -10,7 +10,12 @@ import {
   recognizeAgentProcessFromCommandLine
 } from '../shared/agent-process-recognition'
 import { getFirstCommandToken } from '../shared/command-token-scanner'
-import { getProcessTableSnapshot, type ProcessTableRow } from '../shared/process-table-snapshot'
+import { recognizeAgentFromExecutablePath } from '../shared/process-executable-recognition'
+import {
+  getFreshProcessTableSnapshot,
+  getProcessTableSnapshot,
+  type ProcessTableRow
+} from '../shared/process-table-snapshot'
 import { isShellProcess } from '../shared/shell-process-detection'
 import {
   resolveWindowsAgentForegroundProcess,
@@ -200,10 +205,13 @@ function candidateMatchesFallbackWrapper(
 
 async function getRecognizedForegroundDescendant(
   pid: number,
-  fallbackProcess?: string | null
+  fallbackProcess?: string | null,
+  fresh = false
 ): Promise<string | null> {
   try {
-    const rows = await getProcessTableSnapshot()
+    // Why: a confirmation read (SSH parity with the daemon) must inspect a scan
+    // started after the caller's command boundary, not a <=500ms-stale cache.
+    const rows = fresh ? await getFreshProcessTableSnapshot() : await getProcessTableSnapshot()
     const root = rows.find((row) => row.pid === pid)
     const candidates = collectDescendants(rows, pid).sort(
       (a, b) => candidateScore(b) - candidateScore(a)
@@ -235,6 +243,21 @@ async function getRecognizedForegroundDescendant(
         return recognized.processName
       }
     }
+    // Why: a renamed/forked agent binary (argv0 rename, native fork at a
+    // non-standard path) hides from command-line recognition. Lazily resolve
+    // the real executable image for the still-unrecognized non-shell foreground
+    // candidates and re-run recognition — per-PID cached, foreground-only, no
+    // extra `ps` scan. Interpreter forks resolve to node/python and stay
+    // unrecognized (script CLIs are covered by argv recognition above).
+    for (const candidate of inspectionCandidates) {
+      if (!candidate.stat.includes('+') || isShellProcess(processCommandToken(candidate.command))) {
+        continue
+      }
+      const recognized = await recognizeAgentFromExecutablePath(candidate.pid, candidate.command)
+      if (recognized) {
+        return recognized.processName
+      }
+    }
   } catch {
     // Fall through to node-pty's process name or the root command name.
   }
@@ -246,7 +269,8 @@ async function getRecognizedForegroundDescendant(
  */
 export async function getForegroundProcessName(
   pid: number,
-  fallbackProcess?: string | null
+  fallbackProcess?: string | null,
+  options: { fresh?: boolean } = {}
 ): Promise<string | null> {
   if (fallbackProcess) {
     const fallbackRecognition = recognizeAgentProcess(fallbackProcess)
@@ -258,14 +282,20 @@ export async function getForegroundProcessName(
         return fallbackProcess
       }
       return (
-        (await resolveWindowsAgentForegroundProcess(pid, fallbackProcess, {})) ?? fallbackProcess
+        (await resolveWindowsAgentForegroundProcess(
+          pid,
+          fallbackProcess,
+          // Why: a confirmation forces a post-boundary CIM scan so a stale cached
+          // read cannot hide a live agent behind a recognized-fallback shortcut.
+          options.fresh ? { fresh: true, forceProcessScan: true } : {}
+        )) ?? fallbackProcess
       )
     }
     if (!isShellProcess(fallbackProcess) && !isAgentForegroundWrapperProcess(fallbackProcess)) {
       return fallbackProcess
     }
   }
-  const recognized = await getRecognizedForegroundDescendant(pid, fallbackProcess)
+  const recognized = await getRecognizedForegroundDescendant(pid, fallbackProcess, options.fresh)
   if (recognized) {
     return recognized
   }
