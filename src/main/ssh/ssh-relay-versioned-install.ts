@@ -122,8 +122,8 @@ export function computeRemoteRelayDir(
  * Probe whether a fully-installed relay already exists at remoteRelayDir.
  *
  * "Fully installed" means: the directory contains relay.js, its isolated
- * relay-watcher.js child, and the .install-complete sentinel written at the
- * end of a successful install. Missing artifacts force a complete re-deploy.
+ * relay-watcher.js child, the managed-hook runtime companion, and the
+ * .install-complete sentinel. Missing artifacts force a complete re-deploy.
  */
 export async function isRelayAlreadyInstalled(
   conn: SshConnection,

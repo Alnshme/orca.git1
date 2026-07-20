@@ -63,6 +63,7 @@ import { pickRemoteCliEnv } from './remote-cli-env'
 import { relayLogLine } from './relay-diagnostic-log'
 import { remoteCliRequestTimeoutMs } from './remote-cli-timeout'
 import { shouldReadRemoteCliStdin } from './remote-cli-stdin'
+import { registerManagedHookInstaller } from './managed-hook-installer'
 
 const DEFAULT_GRACE_MS = DEFAULT_SSH_RELAY_GRACE_PERIOD_SECONDS * 1000
 const SOCK_NAME = 'relay.sock'
@@ -630,6 +631,10 @@ async function main(): Promise<void> {
     const replayed = hookServer.replayCachedPayloadsForPanes()
     return { replayed }
   })
+
+  // Why: the relay is already on the remote host, so reusing the existing
+  // installers here collapses hundreds of SFTP request/response RTTs to one RPC.
+  registerManagedHookInstaller(dispatcher)
 
   // Why: Orca ships the OpenCode plugin / Pi extension source bodies over
   // the wire at session-ready (the renderer's bundled hook-service strings
