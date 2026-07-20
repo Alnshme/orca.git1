@@ -1971,6 +1971,9 @@ describe('useIpcEvents updater integration', () => {
       createWebRuntimeSessionTerminal,
       isWebRuntimeSessionActive: vi.fn(() => false)
     }))
+    vi.doMock('sonner', () => ({
+      toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() }
+    }))
     vi.doMock('@/lib/focus-terminal-tab-surface', () => ({
       focusTerminalTabSurface
     }))
@@ -2175,6 +2178,23 @@ describe('useIpcEvents updater integration', () => {
     })
     expect(createTab).toHaveBeenCalledWith('wt-1')
     expect(setActiveTabType).toHaveBeenCalledWith('terminal')
+
+    // Why: issue #9464 — when the worktree is remote-owned and host create fails,
+    // do not fall through to a local createTab (silent no-op / ghost tab).
+    createWebRuntimeSessionTerminal.mockClear()
+    createTab.mockClear()
+    setActiveTabType.mockClear()
+    storeState.settings.activeRuntimeEnvironmentId = 'remote-env-1'
+    newTerminalTabListenerRef.current()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(createWebRuntimeSessionTerminal).toHaveBeenCalledWith({
+      worktreeId: 'wt-1',
+      environmentId: 'remote-env-1',
+      activate: true
+    })
+    expect(createTab).not.toHaveBeenCalled()
+    storeState.settings.activeRuntimeEnvironmentId = undefined
 
     createWebRuntimeSessionTerminal.mockClear()
     createTab.mockClear()
