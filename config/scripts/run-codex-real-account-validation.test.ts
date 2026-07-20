@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -48,6 +48,25 @@ describe('Codex real-account validation harness', () => {
     expect(env.ZDOTDIR).toBeUndefined()
     expect(env.ORCA_CODEX_SYSTEM_DEFAULT_REAL_HOME).toBe('1')
     expect(env.SAFE_VALUE).toBe('preserved')
+  })
+
+  it('pins the real-home flag off when the system-default lane is disabled', async () => {
+    const primaryHome = path.join(os.tmpdir(), 'orca-primary-home-sentinel')
+    const { layout, env } = runValidationModule<{
+      layout: { tempRoot: string }
+      env: Record<string, string | undefined>
+    }>(
+      `
+        const { createValidationEnv, createValidationLayout } = await import(process.argv[1])
+        const layout = await createValidationLayout({ primaryHome: process.argv[2] })
+        const env = createValidationEnv({}, layout, { systemDefaultRealHome: 'off' })
+        console.log(JSON.stringify({ layout, env }))
+      `,
+      [primaryHome]
+    )
+    cleanupPaths.push(layout.tempRoot)
+
+    expect(env.ORCA_CODEX_SYSTEM_DEFAULT_REAL_HOME).toBe('0')
   })
 
   it('records only fingerprints for system-default and managed auth', async () => {
@@ -99,6 +118,35 @@ describe('Codex real-account validation harness', () => {
     expect(path.dirname(layout.tempRoot)).toBe(tempParent)
   })
 
+  it.skipIf(process.platform === 'win32')(
+    'refuses a symlinked temp parent that resolves inside the primary home',
+    async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'orca-symlink-guard-'))
+      cleanupPaths.push(root)
+      const primaryHome = path.join(root, 'primary-home')
+      const insidePrimary = path.join(primaryHome, 'nested-temp')
+      const link = path.join(root, 'temp-link')
+      await mkdir(insidePrimary, { recursive: true })
+      await symlink(insidePrimary, link)
+
+      const { error } = runValidationModule<{ error: string | null }>(
+        `
+        const { createValidationLayout } = await import(process.argv[1])
+        try {
+          const layout = await createValidationLayout({ primaryHome: process.argv[2] })
+          console.log(JSON.stringify({ error: null, layout }))
+        } catch (caught) {
+          console.log(JSON.stringify({ error: caught.message }))
+        }
+      `,
+        [primaryHome],
+        { ORCA_CODEX_VALIDATION_TEMP_PARENT: link }
+      )
+
+      expect(error).toContain('Refusing to place the disposable validation root')
+    }
+  )
+
   it('refuses a temp parent inside the primary home and points at the overrides', () => {
     // Why: matches Windows, where the default %TEMP% lives inside %USERPROFILE%.
     const { error } = runValidationModule<{ error: string | null }>(
@@ -117,6 +165,52 @@ describe('Codex real-account validation harness', () => {
     expect(error).toContain('Refusing to place the disposable validation root')
     expect(error).toContain('--temp-parent')
     expect(error).toContain('ORCA_CODEX_VALIDATION_TEMP_PARENT')
+  })
+
+  it('builds via process.execPath and the repo-local electron-vite entry, not npx', () => {
+    // Why: raw `npx` resolves to a .cmd shim on Windows that execFileSync cannot
+    // launch (ENOENT), so the build command must use the current Node binary and
+    // the repository-local electron-vite JS entry to stay cross-platform.
+    const { command, args, entry } = runValidationModule<{
+      command: string
+      args: string[]
+      entry: string
+    }>(
+      `
+        import path from 'node:path'
+        const { resolveElectronViteBuildCommand } = await import(process.argv[1])
+        const repoRoot = process.argv[2]
+        const result = resolveElectronViteBuildCommand(repoRoot)
+        const entry = path.join(repoRoot, 'node_modules', 'electron-vite', 'bin', 'electron-vite.js')
+        console.log(JSON.stringify({ ...result, entry }))
+      `,
+      [path.resolve('.')]
+    )
+
+    expect(command).toBe(process.execPath)
+    expect(command).not.toBe('npx')
+    expect(args[0]).toBe(entry)
+    expect(args.slice(1)).toEqual(['build', '--mode', 'e2e'])
+    expect(args).not.toContain('npx')
+  })
+
+  it('fails clearly when the repo-local electron-vite entry is unavailable', async () => {
+    const emptyRoot = await mkdtemp(path.join(os.tmpdir(), 'orca-no-electron-vite-'))
+    cleanupPaths.push(emptyRoot)
+    const { error } = runValidationModule<{ error: string | null }>(
+      `
+        const { resolveElectronViteBuildCommand } = await import(process.argv[1])
+        try {
+          resolveElectronViteBuildCommand(process.argv[2])
+          console.log(JSON.stringify({ error: null }))
+        } catch (caught) {
+          console.log(JSON.stringify({ error: caught.message }))
+        }
+      `,
+      [emptyRoot]
+    )
+
+    expect(error).toContain('electron-vite entry not found')
   })
 })
 

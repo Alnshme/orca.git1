@@ -19,7 +19,10 @@ import path from 'node:path'
 import process from 'node:process'
 import readline from 'node:readline/promises'
 import { pathToFileURL } from 'node:url'
-import { startCodexPrimaryHomeTripwire } from './codex-primary-home-tripwire.mjs'
+import {
+  classifyCodexHomeTripwireEvent,
+  startCodexPrimaryHomeTripwire
+} from './codex-primary-home-tripwire.mjs'
 import {
   cleanupValidationDaemons,
   closeValidationElectronApp
@@ -57,7 +60,16 @@ function isWithin(candidate, parent) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
 }
 
-export function createValidationEnv(inheritedEnv, layout) {
+async function resolveRealPath(candidate) {
+  try {
+    return await realpath(candidate)
+  } catch {
+    // Why: containment guards must still run for paths that do not exist yet.
+    return candidate
+  }
+}
+
+export function createValidationEnv(inheritedEnv, layout, options = {}) {
   const env = { ...inheritedEnv }
   for (const key of RESTRICTED_ENV_KEYS) {
     delete env[key]
@@ -70,7 +82,11 @@ export function createValidationEnv(inheritedEnv, layout) {
     ORCA_E2E_HOME_DIR: layout.homeDir,
     ORCA_E2E_USER_DATA_DIR: layout.userDataDir,
     ORCA_USER_DATA_PATH: layout.userDataDir,
-    ORCA_CODEX_SYSTEM_DEFAULT_REAL_HOME: '1'
+    // Why: flag OFF pins every codex spawn to an explicit managed CODEX_HOME,
+    // so native codex never resolves the OS profile — the only Windows
+    // configuration where strict zero-event containment is reachable. It also
+    // exercises the emergency kill-switch lane users fall back to.
+    ORCA_CODEX_SYSTEM_DEFAULT_REAL_HOME: options.systemDefaultRealHome === 'off' ? '0' : '1'
   }
 }
 
@@ -78,10 +94,16 @@ export async function createValidationLayout(options = {}) {
   const primaryHome = path.resolve(options.primaryHome ?? os.homedir())
   const envTempParent = process.env.ORCA_CODEX_VALIDATION_TEMP_PARENT?.trim()
   const tempParent = path.resolve(options.tempParent ?? (envTempParent || os.tmpdir()))
+  // Why: guards must compare canonical paths — a symlinked temp parent must
+  // not smuggle the disposable root inside the primary home.
+  const [primaryHomeReal, tempParentReal] = await Promise.all([
+    resolveRealPath(primaryHome),
+    resolveRealPath(tempParent)
+  ])
   // Why: on Windows the default %TEMP% lives inside %USERPROFILE%, which the
   // disposable-home guard below rightly refuses. Fail before creating anything
   // and point at the overrides instead of aborting with an opaque guard error.
-  if (samePath(tempParent, primaryHome) || isWithin(tempParent, primaryHome)) {
+  if (samePath(tempParentReal, primaryHomeReal) || isWithin(tempParentReal, primaryHomeReal)) {
     throw new Error(
       `Refusing to place the disposable validation root inside the primary home (${primaryHome}). ` +
         'Pass --temp-parent <dir> or set ORCA_CODEX_VALIDATION_TEMP_PARENT to a directory outside it.'
@@ -94,18 +116,19 @@ export async function createValidationLayout(options = {}) {
     mkdir(homeDir, { recursive: true, mode: 0o700 }),
     mkdir(userDataDir, { recursive: true, mode: 0o700 })
   ])
-  if (samePath(primaryHome, homeDir) || isWithin(homeDir, primaryHome)) {
+  const homeDirReal = await resolveRealPath(homeDir)
+  if (samePath(primaryHomeReal, homeDirReal) || isWithin(homeDirReal, primaryHomeReal)) {
     throw new Error('Refusing to place the disposable validation home inside the primary home')
   }
   return { primaryHome, tempRoot, homeDir, userDataDir }
 }
 
-async function seedCompletedProfile(layout) {
+async function seedCompletedProfile(layout, options = {}) {
   // Why: the validation is about account routing, so first-run education and
   // telemetry overlays must not obscure the account controls under test.
   const profile = {
     settings: {
-      codexSystemDefaultRealHomeEnabled: true,
+      codexSystemDefaultRealHomeEnabled: options.systemDefaultRealHome !== 'off',
       telemetry: {
         optedIn: true,
         installId: '00000000-0000-4000-8000-000000000000',
@@ -245,7 +268,9 @@ function parseArgs(argv) {
     reportPath: null,
     primaryHome: os.homedir(),
     configTemplate: null,
-    tempParent: null
+    tempParent: null,
+    laneAwareContainment: false,
+    systemDefaultRealHome: 'on'
   }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -275,9 +300,22 @@ function parseArgs(argv) {
       options.skipBuild = true
     } else if (arg === '--keep') {
       options.keep = true
+    } else if (arg === '--system-default-real-home') {
+      const value = readValue()
+      if (value !== 'on' && value !== 'off') {
+        throw new Error('--system-default-real-home must be "on" or "off"')
+      }
+      options.systemDefaultRealHome = value
+    } else if (arg === '--lane-aware-containment') {
+      // Why: on Windows the flag-ON system-default lane cannot be env-sandboxed
+      // (native codex ignores USERPROFILE), so strict zero-event containment is
+      // structurally unreachable there. This mode records codex's designed
+      // volatile churn without aborting while every other real-home write stays
+      // a hard failure. The absolute zero-event claim is carried by macOS runs.
+      options.laneAwareContainment = true
     } else if (arg === '--help') {
       console.log(
-        'Usage: node config/scripts/run-codex-real-account-validation.mjs [--scenario mixed|managed-only|codex-lb] [--config-template <path>] [--temp-parent <dir>] [--skip-build] [--dry-run] [--close-after-launch] [--keep] [--report <path>]'
+        'Usage: node config/scripts/run-codex-real-account-validation.mjs [--scenario mixed|managed-only|codex-lb] [--config-template <path>] [--temp-parent <dir>] [--skip-build] [--dry-run] [--close-after-launch] [--keep] [--lane-aware-containment] [--system-default-real-home on|off] [--report <path>]'
       )
       process.exit(0)
     } else {
@@ -293,6 +331,28 @@ function parseArgs(argv) {
   return options
 }
 
+// Why: `npx` resolves to a .cmd shim on Windows that execFileSync cannot launch
+// (ENOENT), so the harness could not build its own app there. Run the
+// repository-local electron-vite JS entry with the current Node binary instead;
+// process.execPath + a resolved .js path behaves identically on macOS, Linux,
+// and Windows without a shell.
+export function resolveElectronViteBuildCommand(repoRoot) {
+  const electronViteEntry = path.join(
+    repoRoot,
+    'node_modules',
+    'electron-vite',
+    'bin',
+    'electron-vite.js'
+  )
+  if (!existsSync(electronViteEntry)) {
+    throw new Error(
+      `Cannot build the validation app: electron-vite entry not found at ${electronViteEntry}. ` +
+        'Install dependencies (pnpm install) or pass --skip-build with a prebuilt out/main/index.js.'
+    )
+  }
+  return { command: process.execPath, args: [electronViteEntry, 'build', '--mode', 'e2e'] }
+}
+
 function buildAppIfNeeded(repoRoot, skipBuild) {
   const mainPath = path.join(repoRoot, 'out', 'main', 'index.js')
   if (skipBuild) {
@@ -301,7 +361,8 @@ function buildAppIfNeeded(repoRoot, skipBuild) {
     }
     return mainPath
   }
-  execFileSync('npx', ['electron-vite', 'build', '--mode', 'e2e'], {
+  const { command, args } = resolveElectronViteBuildCommand(repoRoot)
+  execFileSync(command, args, {
     cwd: repoRoot,
     stdio: 'inherit',
     env: { ...process.env, VITE_EXPOSE_STORE: 'true' }
@@ -420,7 +481,7 @@ async function main() {
   const reportPath =
     options.reportPath ??
     path.join(os.tmpdir(), `orca-codex-real-account-${options.scenario}-${Date.now()}.json`)
-  const launchEnv = createValidationEnv(process.env, layout)
+  const launchEnv = createValidationEnv(process.env, layout, options)
   let app = null
   let tripwire = null
   const abortController = new AbortController()
@@ -441,11 +502,21 @@ async function main() {
   }
 
   try {
-    await seedCompletedProfile(layout)
+    await seedCompletedProfile(layout, options)
     await installCodexConfigTemplate(layout, options.configTemplate)
     tripwire = await startCodexPrimaryHomeTripwire({
       primaryHome: layout.primaryHome,
       onChange: (event) => {
+        if (
+          options.laneAwareContainment &&
+          classifyCodexHomeTripwireEvent(event) === 'designed-system-default'
+        ) {
+          console.warn(
+            '[LANE-DESIGNED] Real ~/.codex volatile churn from the system-default codex lane (recorded, not a violation)'
+          )
+          console.warn(JSON.stringify(event, null, 2))
+          return
+        }
         console.error('\u001b[31;1m[VALIDATION ABORTED] Primary ~/.codex changed\u001b[0m')
         console.error(JSON.stringify(event, null, 2))
         abortController.abort()
@@ -495,7 +566,10 @@ async function main() {
       await closeValidationElectronApp(app)
       await cleanupValidationDaemons(layout.userDataDir)
       if (tripwire) {
-        report.tripwire = await tripwire.stop()
+        const tripwireStatus = await tripwire.stop()
+        report.tripwire = options.laneAwareContainment
+          ? { ...tripwireStatus, laneAware: summarizeLaneAwareTripwire(tripwireStatus.events) }
+          : tripwireStatus
       }
       report.checkpoints.push({ label: 'shutdown', ...(await snapshotValidationState(layout)) })
       report.completedAt = new Date().toISOString()
@@ -505,7 +579,14 @@ async function main() {
         if (options.keep) {
           console.warn(`Credential-bearing disposable root kept at ${layout.tempRoot}`)
         } else {
-          await rm(layout.tempRoot, { recursive: true })
+          // Why: a detached codex descendant can briefly hold a Windows handle
+          // in the disposable home; retry so cleanup never strands credentials.
+          await rm(layout.tempRoot, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 250
+          })
           console.log('Removed the credential-bearing disposable root.')
         }
       } finally {
@@ -515,11 +596,34 @@ async function main() {
     }
   }
 
-  if (report.tripwire && !report.tripwire.clean) {
+  const tripwireFailed = report.tripwire
+    ? options.laneAwareContainment
+      ? report.tripwire.laneAware.violations.length > 0
+      : !report.tripwire.clean
+    : false
+  if (tripwireFailed) {
     process.exitCode = 2
   } else {
+    if (options.laneAwareContainment && report.tripwire?.events.length) {
+      console.warn(
+        `Lane-aware containment: ${report.tripwire.laneAware.designedLaneEvents.length} designed system-default event(s) recorded, 0 violations. Review them in the report.`
+      )
+    }
     console.log(`Validation harness complete. Report: ${reportPath}`)
   }
+}
+
+function summarizeLaneAwareTripwire(events) {
+  const designedLaneEvents = []
+  const violations = []
+  for (const event of events) {
+    if (classifyCodexHomeTripwireEvent(event) === 'designed-system-default') {
+      designedLaneEvents.push(event)
+    } else {
+      violations.push(event)
+    }
+  }
+  return { designedLaneEvents, violations }
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null

@@ -2001,6 +2001,74 @@ describe('CodexAccountService config sync', () => {
     }
   })
 
+  it('waits for reauthentication to replace existing Windows auth before killing login', async () => {
+    vi.resetModules()
+    vi.useFakeTimers()
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: PassThrough
+      stderr: PassThrough
+      kill: () => void
+      pid: number
+      exitCode: number | null
+      signalCode: string | null
+    }
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.kill = vi.fn()
+    child.pid = 4343
+    child.exitCode = null
+    child.signalCode = null
+    const execFileSyncMock = vi.fn()
+    vi.doMock('node:child_process', () => ({
+      execFileSync: execFileSyncMock,
+      spawn: vi.fn(() => child)
+    }))
+    vi.doMock('../codex-cli/command', () => ({ resolveCodexCommand: () => 'codex' }))
+    const authPath = join(testState.fakeHomeDir, 'auth.json')
+    writeFileSync(
+      authPath,
+      createCodexAuthJson('user@example.com', 'provider-account-1', 'old-token'),
+      'utf-8'
+    )
+
+    try {
+      const { CodexAccountService } = await import('./service')
+      const service = new CodexAccountService(
+        createStore(createSettings()) as never,
+        createRateLimits() as never,
+        createRuntimeHome() as never
+      )
+      const loginPromise = (
+        service as unknown as { runCodexLogin(managedHomePath: string): Promise<void> }
+      ).runCodexLogin(testState.fakeHomeDir)
+
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(execFileSyncMock).not.toHaveBeenCalled()
+
+      writeFileSync(
+        authPath,
+        createCodexAuthJson('user@example.com', 'provider-account-1', 'new-token'),
+        'utf-8'
+      )
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(execFileSyncMock).toHaveBeenCalledWith(
+        'taskkill',
+        ['/pid', '4343', '/t', '/f'],
+        expect.objectContaining({ windowsHide: true, stdio: 'ignore' })
+      )
+
+      child.emit('close', 1)
+      await expect(loginPromise).resolves.toBeUndefined()
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform)
+      vi.useRealTimers()
+      vi.doUnmock('node:child_process')
+      vi.doUnmock('../codex-cli/command')
+    }
+  })
+
   it('removes managed homes with bounded rm retries for transient Windows locks', async () => {
     vi.resetModules()
     const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs') // eslint-disable-line @typescript-eslint/consistent-type-imports -- vi.importActual requires inline import()
@@ -2059,9 +2127,7 @@ describe('CodexAccountService config sync', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
     try {
-      managedHomePath = actualFs.realpathSync(
-        createManagedHome(testState.userDataDir, 'account-1')
-      )
+      managedHomePath = actualFs.realpathSync(createManagedHome(testState.userDataDir, 'account-1'))
       const store = createStore(createSettings())
       const rateLimits = createRateLimits()
       const runtimeHome = createRuntimeHome()
@@ -2185,6 +2251,32 @@ describe('CodexAccountService config sync', () => {
       } finally {
         warn.mockRestore()
       }
+    })
+
+    it('fails a corrupt managed auth.json without echoing credential bytes', async () => {
+      const secret = 'sk-managed-secret-never-log'
+      const managedHomePath = createManagedHome(
+        testState.userDataDir,
+        'account-1',
+        '',
+        `{"tokens": {"refresh_token": "${secret}"`
+      )
+      const service = await newService()
+
+      let thrown: Error | null = null
+      try {
+        ;(
+          service as unknown as {
+            readIdentityFromHome(managedHomePath: string, expectedAccountId: string): unknown
+          }
+        ).readIdentityFromHome(managedHomePath, 'account-1')
+      } catch (error) {
+        thrown = error as Error
+      }
+
+      expect(thrown).not.toBeNull()
+      expect(thrown!.message).toBe('Codex auth.json is corrupt or not valid JSON')
+      expect(thrown!.message).not.toContain(secret)
     })
 
     it('does not log auth contents when auth.json is malformed', async () => {
