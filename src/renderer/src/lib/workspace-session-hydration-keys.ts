@@ -1,5 +1,8 @@
+import type { ExecutionHostId } from '../../../shared/execution-host'
+import { parseExecutionHostId } from '../../../shared/execution-host'
 import type { WorkspaceKey, WorkspaceSessionState } from '../../../shared/types'
 import { parseWorkspaceKey } from '../../../shared/workspace-scope'
+import { getRepoIdFromWorktreeId } from '../../../shared/worktree-id'
 
 export type WorkspaceSessionHydrationOptions = {
   additionalValidWorkspaceKeys?: readonly WorkspaceKey[]
@@ -69,6 +72,59 @@ export function collectFolderWorkspaceKeysFromSession(
   }
 
   return [...keys]
+}
+
+export function collectWorktreeRecoveryRepoIdsFromSession(
+  session: WorkspaceSessionState,
+  runtimeHostIdByWorkspaceSessionKey?: Record<string, ExecutionHostId>
+): string[] {
+  const rawWorktreeIdFromSessionKey = (value: string): string | null => {
+    const scope = parseWorkspaceKey(value)
+    if (scope?.type === 'folder') {
+      return null
+    }
+    return scope?.type === 'worktree' ? scope.worktreeId : value
+  }
+  const isRuntimeOwned = (sessionKey: string, rawWorktreeId: string): boolean =>
+    [sessionKey, rawWorktreeId].some(
+      (key) => parseExecutionHostId(runtimeHostIdByWorkspaceSessionKey?.[key])?.kind === 'runtime'
+    )
+
+  const shutdownIds = session.activeWorktreeIdsOnShutdown
+  const candidateWorktreeIds = shutdownIds
+    ? new Set(
+        shutdownIds.map(rawWorktreeIdFromSessionKey).filter((id): id is string => Boolean(id))
+      )
+    : null
+  const remoteTabIds = new Set(Object.keys(session.remoteSessionIdsByTabId ?? {}))
+  const terminalLayoutsByTabId = session.terminalLayoutsByTabId ?? {}
+  const repoIds = new Set<string>()
+
+  for (const [sessionKey, tabs] of Object.entries(session.tabsByWorktree ?? {})) {
+    const rawWorktreeId = rawWorktreeIdFromSessionKey(sessionKey)
+    if (
+      !rawWorktreeId ||
+      (candidateWorktreeIds && !candidateWorktreeIds.has(rawWorktreeId)) ||
+      isRuntimeOwned(sessionKey, rawWorktreeId)
+    ) {
+      continue
+    }
+    const hasPersistedSession = tabs.some((tab) => {
+      if (tab.ptyId || remoteTabIds.has(tab.id)) {
+        return true
+      }
+      const layout = terminalLayoutsByTabId[tab.id]
+      return Object.values(layout?.ptyIdsByLeafId ?? {}).some(Boolean)
+    })
+    if (hasPersistedSession) {
+      const repoId = getRepoIdFromWorktreeId(rawWorktreeId)
+      if (repoId) {
+        repoIds.add(repoId)
+      }
+    }
+  }
+
+  return [...repoIds].sort()
 }
 
 export function addAdditionalValidWorkspaceKeys(
