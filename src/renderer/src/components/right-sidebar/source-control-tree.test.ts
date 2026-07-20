@@ -5,6 +5,7 @@ import {
   buildSourceControlTree,
   applyGitStatusEntryAreasToSourceControlTree,
   collectSourceControlTreeFileEntries,
+  collectSourceControlTreeFileEntriesInOrder,
   compactSourceControlTree,
   flattenSourceControlTree,
   namespaceSourceControlTreeDirectoryKeys
@@ -82,6 +83,44 @@ describe('buildSourceControlTree', () => {
     expect(src ? collectSourceControlTreeFileEntries(src).map((item) => item.path) : []).toEqual([
       'src/components/Button.tsx',
       'src/app.ts'
+    ])
+  })
+
+  it('orders file entries to match the file tree the PR view actually renders', () => {
+    // Why: the PR "Files changed" diff sections order via
+    // collectSourceControlTreeFileEntriesInOrder, while the file tree renders via
+    // compactSourceControlTree(buildSourceControlTree(...)) + flatten (see
+    // CombinedDiffFileTree.buildBranchRows). Assert both leaf orders match so the
+    // list and diff stay in sync — including that compaction preserves leaf order.
+    const entries: GitBranchChangeEntry[] = [
+      { path: 'README.md', status: 'modified' },
+      { path: 'src/renderer/index.ts', status: 'modified' },
+      { path: 'src/renderer/components/Button.tsx', status: 'added' },
+      { path: 'src/main/app.ts', status: 'modified' },
+      { path: 'docs/guide.md', status: 'modified' }
+    ]
+
+    // Mirror CombinedDiffFileTree.buildBranchRows exactly (compact + flatten).
+    const renderedTreeFileOrder = flattenSourceControlTree(
+      compactSourceControlTree(buildSourceControlTree('combined-commit', entries)),
+      new Set()
+    )
+      .filter((node) => node.type === 'file')
+      .map((node) => node.path)
+
+    const sectionOrder = collectSourceControlTreeFileEntriesInOrder(
+      buildSourceControlTree('combined-commit', entries)
+    ).map((item) => item.path)
+
+    // The diff section order must equal what the file tree renders.
+    expect(sectionOrder).toEqual(renderedTreeFileOrder)
+    // API input order is reordered into directory-first, path-sorted tree order.
+    expect(sectionOrder).toEqual([
+      'docs/guide.md',
+      'src/main/app.ts',
+      'src/renderer/components/Button.tsx',
+      'src/renderer/index.ts',
+      'README.md'
     ])
   })
 
