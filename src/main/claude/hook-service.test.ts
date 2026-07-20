@@ -7,6 +7,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, describe, expect, it } from 'vitest'
+import type * as InstallerUtilsModule from '../agent-hooks/installer-utils'
+
+const installerUtilsTestState = vi.hoisted(() => ({ forceUpdateFailure: false }))
+
+vi.mock('../agent-hooks/installer-utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof InstallerUtilsModule>()
+  return {
+    ...actual,
+    updateHooksJsonWithRetry: (
+      ...args: Parameters<typeof actual.updateHooksJsonWithRetry>
+    ): ReturnType<typeof actual.updateHooksJsonWithRetry> =>
+      installerUtilsTestState.forceUpdateFailure ? null : actual.updateHooksJsonWithRetry(...args)
+  }
+})
 
 vi.mock('electron', () => ({
   app: {
@@ -16,7 +30,7 @@ vi.mock('electron', () => ({
 
 import type { SFTPWrapper } from 'ssh2'
 import { createManagedCommandMatcher } from '../agent-hooks/installer-utils'
-import { ClaudeHookService } from './hook-service'
+import { ClaudeHookService, createClaudeConfigDirHookService } from './hook-service'
 import { OPENCLAUDE_HOOK_SETTINGS } from './hook-settings'
 
 const CLAUDE_SCRIPT_FILE_NAME = process.platform === 'win32' ? 'claude-hook.cmd' : 'claude-hook.sh'
@@ -226,6 +240,7 @@ describe('ClaudeHookService.install', () => {
         )
         expect(script).toContain('%SystemRoot%\\System32\\curl.exe')
         expect(script).toContain('--data-urlencode "payload@-"')
+        expect(script).toContain('--data-urlencode "configDir=%CLAUDE_CONFIG_DIR%"')
         expect(script).toContain('/hook/claude')
         expect(script).not.toMatch(/Invoke-WebRequest/i)
       } finally {
@@ -234,6 +249,129 @@ describe('ClaudeHookService.install', () => {
       }
     }
   )
+})
+
+describe('ClaudeHookService.remove', () => {
+  // Why: remove() must be a strict no-op when Orca never installed anything —
+  // it must not create ~/.claude (or its settings.json), and it must not
+  // rewrite/reformat (or .bak-roll) a user settings file with no managed hooks.
+  it('does not create settings.json or the config dir when nothing was installed', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-noop-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const status = new ClaudeHookService().remove()
+      expect(status.state).toBe('not_installed')
+      expect(existsSync(join(tmpHome, '.claude'))).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('leaves a user settings file byte-identical when it holds no managed hooks', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-user-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const settingsPath = join(tmpHome, '.claude', 'settings.json')
+      mkdirSync(join(tmpHome, '.claude'), { recursive: true })
+      // Deliberately NOT Orca's serialization: tabs, no trailing newline.
+      const userContent = '{\n\t"env": {"AWS_REGION": "us-west-2"},\n\t"hooks": {}}'
+      writeFileSync(settingsPath, userContent)
+
+      const status = new ClaudeHookService().remove()
+
+      expect(status.state).toBe('not_installed')
+      expect(readFileSync(settingsPath, 'utf-8')).toBe(userContent)
+      expect(existsSync(`${settingsPath}.bak`)).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('removes managed hooks and keeps user entries when Orca did install', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-installed-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const settingsPath = join(tmpHome, '.claude', 'settings.json')
+      mkdirSync(join(tmpHome, '.claude'), { recursive: true })
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          hooks: { Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/user-hook' }] }] }
+        })
+      )
+      const service = new ClaudeHookService()
+      expect(service.install().state).toBe('installed')
+
+      const status = service.remove()
+
+      expect(status.state).toBe('not_installed')
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as {
+        hooks: Record<string, { hooks: { command: string }[] }[]>
+      }
+      const commands = Object.values(settings.hooks).flatMap((definitions) =>
+        definitions.flatMap((definition) => definition.hooks.map((hook) => hook.command))
+      )
+      expect(commands).toEqual(['/usr/local/bin/user-hook'])
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('reports an error when the guarded settings update cannot complete', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-remove-failed-update-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      const service = new ClaudeHookService()
+      expect(service.install().state).toBe('installed')
+      installerUtilsTestState.forceUpdateFailure = true
+
+      const status = service.remove()
+
+      expect(status).toMatchObject({
+        state: 'error',
+        managedHooksPresent: false,
+        detail: 'Could not parse Claude settings.json'
+      })
+    } finally {
+      installerUtilsTestState.forceUpdateFailure = false
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('ClaudeHookService Devin import guard', () => {
+  it('limits the shared script skip to the default Claude config dir', () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'orca-claude-flavor-devin-'))
+    vi.stubEnv('HOME', tmpHome)
+    vi.stubEnv('USERPROFILE', tmpHome)
+    try {
+      expect(createClaudeConfigDirHookService('.claude-grok').install().state).toBe('installed')
+
+      const script = readFileSync(
+        join(tmpHome, '.orca', 'agent-hooks', CLAUDE_SCRIPT_FILE_NAME),
+        'utf-8'
+      )
+      if (process.platform === 'win32') {
+        expect(script).toContain('if "%CLAUDE_CONFIG_DIR%"==""')
+        expect(script).toContain('%%~nxI"==".claude"')
+      } else {
+        expect(script).toContain('orca_claude_config_dir=${CLAUDE_CONFIG_DIR%/}')
+        expect(script).toContain('[ -z "$orca_claude_config_dir" ]')
+        expect(script).toContain('[ "${orca_claude_config_dir##*/}" = ".claude" ]')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('ClaudeHookService.installRemote', () => {
@@ -272,12 +410,19 @@ describe('ClaudeHookService.installRemote', () => {
     const script = fs.files.get('/home/dev/.orca/agent-hooks/claude-hook.sh')
     expect(script).toContain('#!/bin/sh')
     expect(script).toContain('DEVIN_PROJECT_DIR')
+    expect(script).toContain('orca_claude_config_dir=${CLAUDE_CONFIG_DIR%/}')
+    expect(script).toContain('[ -z "$orca_claude_config_dir" ]')
+    expect(script).toContain('[ "${orca_claude_config_dir##*/}" = ".claude" ]')
     // Why: payload is piped to curl via stdin (`payload@-`) so it never lands
     // on the curl command line (EDR oversized-command-line false positive),
     // matching the Windows curl.exe hook post.
     expect(script).toContain('printf \'%s\' "$payload" | curl')
     expect(script).toContain('--data-urlencode "payload@-"')
     expect(script).not.toContain('--data-urlencode "payload=${payload}"')
+    // Why: the configDir field labels which CLAUDE_CONFIG_DIR flavor posted —
+    // the path string only, never the hook token.
+    expect(script).toContain('--data-urlencode "configDir=${CLAUDE_CONFIG_DIR}"')
+    expect(script).not.toContain('configDir=${ORCA_AGENT_HOOK_TOKEN}')
     expect(fs.modes.get('/home/dev/.orca/agent-hooks/claude-hook.sh')).toBe(0o755)
   })
 

@@ -1,42 +1,24 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  chmodSync,
-  copyFileSync,
-  renameSync,
-  unlinkSync
-} from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, renameSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { AgentHookSource } from '../../shared/agent-hook-relay'
 import { grantDirAcl, isPermissionError } from '../win32-utils'
 import { POSIX_HOOK_STDIN_DRAIN_COMMAND } from './hook-stdin-contract'
+import type { HookCommandConfig, HookDefinition } from './hooks-json-file'
 
-export type HookCommandConfig = {
-  type: 'command'
-  command: string
-  timeout?: number
-  async?: boolean
-  statusMessage?: string
-  [key: string]: unknown
-}
-
-export type HookDefinition = {
-  matcher?: string
-  command?: string
-  bash?: string
-  powershell?: string
-  hooks?: HookCommandConfig[]
-  [key: string]: unknown
-}
-
-export type HooksConfig = {
-  hooks?: Record<string, HookDefinition[]>
-  [key: string]: unknown
-}
+// Why: the hooks-JSON file contract lives in `hooks-json-file.ts`; re-export
+// it here so every installer keeps its single historical import surface.
+export {
+  isPlainObject,
+  readHooksJson,
+  readRawHooksFile,
+  updateHooksJsonWithRetry,
+  writeHooksJson,
+  type HookCommandConfig,
+  type HookDefinition,
+  type HooksConfig
+} from './hooks-json-file'
 
 // Why: host-level backstop (seconds) for Orca-managed status hooks. The shell
 // wrapper's curl `--max-time 1.5` is the normal dead-endpoint bound; this caps a
@@ -59,23 +41,6 @@ export function buildManagedCommandHook(
 // definition itself (Cursor's documented top-level shape).
 export function buildManagedCommandDefinition(command: string): HookDefinition {
   return { command, timeout: MANAGED_HOOK_TIMEOUT_SECONDS }
-}
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-export function readHooksJson(configPath: string): HooksConfig | null {
-  if (!existsSync(configPath)) {
-    return {}
-  }
-
-  try {
-    const parsed = JSON.parse(readFileSync(configPath, 'utf-8'))
-    return isPlainObject(parsed) ? parsed : null
-  } catch {
-    return null
-  }
 }
 
 // Why: callers in install/remove need to match not just the exact current
@@ -223,7 +188,12 @@ export function buildWindowsAgentHookPostCommand(source: AgentHookSource): strin
 // form fields as the POSIX hook and reads the raw payload from stdin via
 // `--data-urlencode payload@-`, so UTF-8 (e.g. CJK prompts) survives byte-for-
 // byte without the code-page translation that previously forced PowerShell.
-export function buildWindowsAgentHookCurlPostCommand(source: AgentHookSource): string {
+export function buildWindowsAgentHookCurlPostCommand(
+  source: AgentHookSource,
+  // Extra `field=%VAR%` form fields. Batch-file context expands an undefined
+  // %VAR% to empty, which the server treats the same as an absent field.
+  extraFormFields: readonly string[] = []
+): string {
   return [
     '"%SystemRoot%\\System32\\curl.exe" -sS -X POST',
     `"http://127.0.0.1:%ORCA_AGENT_HOOK_PORT%/hook/${source}"`,
@@ -236,6 +206,7 @@ export function buildWindowsAgentHookCurlPostCommand(source: AgentHookSource): s
     '--data-urlencode "worktreeId=%ORCA_WORKTREE_ID%"',
     '--data-urlencode "env=%ORCA_AGENT_HOOK_ENV%"',
     '--data-urlencode "version=%ORCA_AGENT_HOOK_VERSION%"',
+    ...extraFormFields.map((field) => `--data-urlencode "${field}"`),
     '--data-urlencode "payload@-"',
     '>nul 2>&1'
   ].join(' ')
@@ -350,58 +321,5 @@ function writeScriptWithAclRetry(scriptPath: string, content: string): void {
       }
     }
     throw error
-  }
-}
-
-export function writeHooksJson(configPath: string, config: HooksConfig): void {
-  const dir = dirname(configPath)
-  mkdirSync(dir, { recursive: true })
-
-  // Why: write to a temp file then rename so a crash or disk-full mid-write
-  // leaves the original untouched. This is the only safe way to update a
-  // config file the user may have hand-edited.
-  //
-  // Why randomUUID: Date.now() alone collides when two install() calls fire in
-  // the same millisecond targeting the same dir (e.g. a future caller that
-  // installs multiple agents sharing a config dir, or rapid reinstalls from
-  // the settings UI). A collision would corrupt one of the two writes. The
-  // UUID suffix makes the tmp path unique per call.
-  const tmpPath = join(dir, `.${Date.now()}-${randomUUID()}.tmp`)
-  const serialized = `${JSON.stringify(config, null, 2)}\n`
-
-  // Why: skip the write (and therefore the .bak rotation) when the on-disk
-  // content is already identical. Without this, every install() rewrites the
-  // file and rolls the backup forward, which can silently destroy the last
-  // recoverable copy if install() is called repeatedly (e.g. on app start).
-  if (existsSync(configPath)) {
-    try {
-      if (readFileSync(configPath, 'utf-8') === serialized) {
-        return
-      }
-    } catch {
-      // Fall through to the normal write path — a read error here is not
-      // worth failing the install for; the atomic write below will either
-      // succeed or throw loudly.
-    }
-  }
-
-  try {
-    writeFileSync(tmpPath, serialized, 'utf-8')
-    // Why: single rolling backup — one file, no accumulation in ~/.claude.
-    // Protects against a merge-logic bug producing bad JSON; the original is
-    // always recoverable from <configPath>.bak until the next write.
-    if (existsSync(configPath)) {
-      copyFileSync(configPath, `${configPath}.bak`)
-    }
-    renameSync(tmpPath, configPath)
-  } finally {
-    // Clean up temp file if rename failed.
-    if (existsSync(tmpPath)) {
-      try {
-        unlinkSync(tmpPath)
-      } catch {
-        // best effort
-      }
-    }
   }
 }
