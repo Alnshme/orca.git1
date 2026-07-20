@@ -44,6 +44,8 @@
     "dev": "pnpm run ensure:electron-runtime && node config/scripts/run-electron-vite-dev.mjs",
     "dev-stable-name": "pnpm run ensure:electron-runtime && node config/scripts/run-electron-vite-dev.mjs --stable-name",
     "dev:web": "vite --config vite.web.config.ts --host 127.0.0.1",
+    "dev:mode": "node config/scripts/local-test-modes.mjs",
+    "test:modes": "node config/scripts/local-test-modes.mjs",
     "build:relay": "node config/scripts/build-relay.mjs",
     "build:computer-macos": "node config/scripts/build-computer-macos.mjs",
     "build:notification-status-macos": "node config/scripts/build-notification-status-macos.mjs",
