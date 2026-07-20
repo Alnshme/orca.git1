@@ -7,7 +7,7 @@ import {
 } from '../../../shared/cross-platform-path'
 import { FLOATING_TERMINAL_WORKTREE_ID } from '../../../shared/constants'
 
-function isPathInsideOrEqual(rootPath: string, candidatePath: string): boolean {
+export function isPathInsideOrEqual(rootPath: string, candidatePath: string): boolean {
   if (candidatePath === rootPath) {
     return true
   }
@@ -159,6 +159,12 @@ export function remapOpenEditorTabsForPathChange({
     })
     const draft = state.editorDrafts[file.id]
     const wasDirty = file.isDirty
+    // Carry the edit-session identity forward: the disk baseline lets the
+    // re-homed tab tell an external write from the move's own watcher echo, and
+    // any live conflict/verification state must not be dropped by the re-home.
+    const carriedSignature = file.lastKnownDiskSignature
+    const carriedMutation = file.externalMutation
+    const carriedPendingVerification = file.pendingDiskBaselineVerification
 
     // Why: renameRuntimePath already moved the file. Clear the untitled marker
     // before closeFile so its cleanup path does not try to delete the old path.
@@ -220,6 +226,15 @@ export function remapOpenEditorTabsForPathChange({
     }
     if (wasDirty) {
       freshState.markFileDirty(reopenedFileId, true)
+    }
+    if (carriedSignature !== undefined) {
+      freshState.setLastKnownDiskSignature(reopenedFileId, carriedSignature)
+    }
+    if (carriedMutation) {
+      freshState.setExternalMutation(reopenedFileId, carriedMutation)
+    }
+    if (carriedPendingVerification) {
+      freshState.setPendingDiskBaselineVerification(reopenedFileId, true)
     }
   }
 }

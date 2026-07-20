@@ -15,7 +15,7 @@ import {
 import { remapOpenEditorTabsForPathChange } from '@/lib/remap-open-editor-tabs-for-path-change'
 import { requestEditorSaveQuiesce } from '@/components/editor/editor-autosave'
 import { commitFileExplorerOp } from './fileExplorerUndoRedo'
-import { renameRuntimePath } from '@/runtime/runtime-file-client'
+import { renameOpenTabsPathOnDisk } from '@/lib/rename-open-editor-tabs-path'
 import { getRightSidebarWorktreeRuntimeSettings } from './file-explorer-runtime-owner'
 
 function extractIpcErrorMessage(err: unknown, fallback: string): string {
@@ -243,16 +243,16 @@ export function useFileExplorerDragDrop({
             worktreePath,
             connectionId
           }
-          await renameRuntimePath(fileContext, sourcePath, newPath)
+          await renameOpenTabsPathOnDisk(fileContext, sourcePath, newPath)
 
           commitFileExplorerOp({
             undo: async () => {
-              await renameRuntimePath(fileContext, newPath, sourcePath)
+              await renameOpenTabsPathOnDisk(fileContext, newPath, sourcePath)
               await Promise.all([refreshDir(destDir), refreshDir(sourceDir)])
               remapOpenTabsForMovedPath(newPath, sourcePath)
             },
             redo: async () => {
-              await renameRuntimePath(fileContext, sourcePath, newPath)
+              await renameOpenTabsPathOnDisk(fileContext, sourcePath, newPath)
               await Promise.all([refreshDir(sourceDir), refreshDir(destDir)])
               remapOpenTabsForMovedPath(sourcePath, newPath)
             }
