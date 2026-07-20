@@ -26,6 +26,7 @@ import type { TerminalOscLinkRange } from '../../shared/terminal-osc-link-ranges
 import type { GitProviderStatusOptions } from './git-provider-status-options'
 import type { PtyBackgroundStreamEvent, PtyDataEvent } from './pty-provider-events'
 import type { PtySpawnResult } from './pty-spawn-result'
+import type * as SenderBinding from './pty-sender-binding'
 
 export type {
   PtyBackgroundStreamEvent,
@@ -94,7 +95,7 @@ export type PtySpawnOptions = {
   terminalWindowsPowerShellImplementation?: 'auto' | 'powershell.exe' | 'pwsh.exe'
   /** Fresh-spawn-only source authority installed before any PTY output is released. */
   startupIngress?: PtyStartupIngressIntent
-}
+} & SenderBinding.PtySenderBindingSpawnOptions
 
 export type { PtySpawnResult }
 
@@ -187,7 +188,7 @@ export type IPtyProvider = {
   getProfiles(): Promise<{ name: string; path: string }[]>
   onData(callback: (payload: PtyDataEvent) => void): () => void
   onReplay(callback: (payload: { id: string; data: string }) => void): () => void
-  onExit(callback: (payload: { id: string; code: number }) => void): () => void
+  onExit(callback: (payload: SenderBinding.PtyExitPayload) => void): () => void
 }
 
 // ─── Filesystem Provider ────────────────────────────────────────────

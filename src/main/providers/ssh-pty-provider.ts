@@ -1,8 +1,21 @@
 import type { SshChannelMultiplexer } from '../ssh/ssh-channel-multiplexer'
 import type { IPtyProvider, PtyProcessInfo, PtySpawnOptions, PtySpawnResult } from './types'
+import type { PtyExitPayload } from './pty-sender-binding'
+import type { RemoteCliBridgeEnv } from './ssh-pty-remote-cli-env'
 import { toAppSshPtyId, toRelaySshPtyId } from './ssh-pty-id'
-import { seedPowerlevel10kWizardEnv } from '../pty/powerlevel10k-wizard-env'
+import {
+  requireSshSenderBindingGeneration,
+  restartSshPtyForSenderBinding
+} from './ssh-sender-binding-restart'
 import { PTY_STARTUP_INGRESS_VERSION } from '../../shared/pty-startup-ingress'
+import {
+  isSshPtyIdentityMismatchError,
+  isSshPtyNotFoundError,
+  SSH_PTY_IDENTITY_MISMATCH_ERROR,
+  SSH_SESSION_EXPIRED_ERROR
+} from './ssh-pty-errors'
+import { sshPtyRelayTimeoutOptions } from './ssh-pty-relay-timeout'
+import { buildSshPtyRemoteCliEnv } from './ssh-pty-remote-cli-env'
 
 type DataCallback = (payload: {
   id: string
@@ -12,36 +25,14 @@ type DataCallback = (payload: {
   seq?: number
 }) => void
 type ReplayCallback = (payload: { id: string; data: string }) => void
-type ExitCallback = (payload: { id: string; code: number }) => void
-type RemoteCliBridgeEnv = {
-  binDir: string
-  relayDir: string
-  nodePath: string
-  sockPath: string
-  pathDelimiter?: ':' | ';'
+type ExitCallback = (payload: PtyExitPayload) => void
+export {
+  isSshPtyIdentityMismatchError,
+  isSshPtyNotFoundError,
+  SSH_PTY_IDENTITY_MISMATCH_ERROR,
+  SSH_SESSION_EXPIRED_ERROR
 }
-
-export const SSH_SESSION_EXPIRED_ERROR = 'SSH_SESSION_EXPIRED'
-export const SSH_PTY_IDENTITY_MISMATCH_ERROR = 'SSH_PTY_IDENTITY_MISMATCH'
-
-export function isSshPtyNotFoundError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err)
-  return /PTY ".+" not found/i.test(message)
-}
-
-export function isSshPtyIdentityMismatchError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err)
-  return message.includes(SSH_PTY_IDENTITY_MISMATCH_ERROR) || /identity mismatch/i.test(message)
-}
-
-// Why: providers take an absolute teardown deadline, but the mux takes a relative
-// timeout — convert only here, at the RPC itself, so sequential relay calls share
-// the remaining budget (undefined keeps the multiplexer default timeout).
-function relayTimeoutOptions(deadlineMs: number | undefined): { timeoutMs: number } | undefined {
-  return deadlineMs === undefined
-    ? undefined
-    : { timeoutMs: Math.max(1, deadlineMs - Date.now()) }
-}
+export { SSH_SENDER_BINDING_RESTART_FAILED_ERROR } from './ssh-sender-binding-restart'
 
 /**
  * Remote PTY provider that proxies all operations through the relay
@@ -54,6 +45,7 @@ export class SshPtyProvider implements IPtyProvider {
   private dataListeners = new Set<DataCallback>()
   private replayListeners = new Set<ReplayCallback>()
   private exitListeners = new Set<ExitCallback>()
+  private senderBindingReplacementByRelayPtyId = new Map<string, string>()
   // Why: store the unsubscribe handle so dispose() can detach from the
   // multiplexer. Without this, notification callbacks keep firing after
   // the provider is torn down on disconnect, routing events to stale state.
@@ -90,11 +82,23 @@ export class SshPtyProvider implements IPtyProvider {
           }
           break
 
-        case 'pty.exit':
+        case 'pty.exit': {
+          const relayPtyId = params.id as string
+          const replacementGeneration = this.senderBindingReplacementByRelayPtyId.get(relayPtyId)
+          if (replacementGeneration) {
+            this.senderBindingReplacementByRelayPtyId.delete(relayPtyId)
+          }
           for (const cb of this.exitListeners) {
-            cb({ id: this.toAppPtyId(params.id as string), code: params.code as number })
+            cb({
+              id: this.toAppPtyId(relayPtyId),
+              code: params.code as number,
+              ...(replacementGeneration
+                ? { replacedBySenderBindingGeneration: replacementGeneration }
+                : {})
+            })
           }
           break
+        }
       }
     })
   }
@@ -107,6 +111,7 @@ export class SshPtyProvider implements IPtyProvider {
     this.dataListeners.clear()
     this.replayListeners.clear()
     this.exitListeners.clear()
+    this.senderBindingReplacementByRelayPtyId.clear()
   }
 
   getConnectionId(): string {
@@ -122,10 +127,28 @@ export class SshPtyProvider implements IPtyProvider {
   }
 
   async spawn(opts: PtySpawnOptions): Promise<PtySpawnResult> {
+    const senderBindingGeneration = requireSshSenderBindingGeneration(opts)
+    let senderBindingRestarted = false
+    if (opts.sessionId) {
+      const relaySessionId = this.toRelayPtyId(opts.sessionId)
+      // Why: attach cannot update the existing remote child environment.
+      senderBindingRestarted = await restartSshPtyForSenderBinding({
+        opts,
+        relaySessionId,
+        pendingByRelayPtyId: this.senderBindingReplacementByRelayPtyId,
+        shutdown: () =>
+          this.mux.request('pty.shutdown', {
+            id: relaySessionId,
+            immediate: true,
+            keepHistory: true,
+            senderBindingGeneration: opts.senderBindingGeneration
+          })
+      })
+    }
     // Why: when sessionId is present, the caller is requesting reattach to an
     // existing relay PTY (persisted across app restart). pty.attach replays
     // the buffered output the relay kept alive during the grace window.
-    if (opts.sessionId) {
+    if (opts.sessionId && !senderBindingRestarted) {
       const relaySessionId = this.toRelayPtyId(opts.sessionId)
       console.warn(
         `[ssh-pty] spawn() called with sessionId=${opts.sessionId}, attempting pty.attach`
@@ -172,7 +195,7 @@ export class SshPtyProvider implements IPtyProvider {
       cols: opts.cols,
       rows: opts.rows,
       cwd: opts.cwd,
-      env: this.withRemoteCliBridgeEnv(opts.env, opts.envToDelete),
+      env: buildSshPtyRemoteCliEnv(opts.env, this.remoteCliBridgeEnv, opts.envToDelete),
       ...(opts.envToDelete?.length ? { envToDelete: opts.envToDelete } : {}),
       // Why: the relay's plugin-overlay env augmenter needs to know which
       // Pi-compatible agent is being launched, while commandDelivery tells it
@@ -202,38 +225,9 @@ export class SshPtyProvider implements IPtyProvider {
     return {
       ...(result as PtySpawnResult),
       id: this.toAppPtyId((result as PtySpawnResult).id),
-      ...(opts.sessionId ? { sessionExpired: true } : {})
+      ...(senderBindingRestarted ? { sessionExpired: true } : {}),
+      ...(senderBindingGeneration ? { senderBindingGeneration } : {})
     }
-  }
-
-  private withRemoteCliBridgeEnv(
-    env: Record<string, string> | undefined,
-    envToDelete?: readonly string[]
-  ): Record<string, string> {
-    const merged = { ...env }
-    if (this.remoteCliBridgeEnv) {
-      const pathDelimiter = this.remoteCliBridgeEnv.pathDelimiter ?? ':'
-      const pathKey = merged.PATH !== undefined ? 'PATH' : merged.Path !== undefined ? 'Path' : null
-      if (pathKey) {
-        const pathValue = merged[pathKey] ?? ''
-        merged[pathKey] = pathValue.split(pathDelimiter).includes(this.remoteCliBridgeEnv.binDir)
-          ? pathValue
-          : pathValue
-            ? `${this.remoteCliBridgeEnv.binDir}${pathDelimiter}${pathValue}`
-            : this.remoteCliBridgeEnv.binDir
-      }
-      merged.ORCA_REMOTE_CLI_BIN_DIR = this.remoteCliBridgeEnv.binDir
-      merged.ORCA_RELAY_DIR = this.remoteCliBridgeEnv.relayDir
-      merged.ORCA_RELAY_NODE_PATH = this.remoteCliBridgeEnv.nodePath
-      merged.ORCA_RELAY_SOCKET_PATH = this.remoteCliBridgeEnv.sockPath
-    }
-    // Why: match local/daemon precedence—managed defaults and augmentations
-    // cannot resurrect values the caller explicitly removed.
-    for (const key of envToDelete ?? []) {
-      delete merged[key]
-    }
-    seedPowerlevel10kWizardEnv(merged, { envToDelete })
-    return merged
   }
 
   async attach(id: string): Promise<void> {
@@ -276,7 +270,7 @@ export class SshPtyProvider implements IPtyProvider {
         immediate: opts.immediate ?? false,
         keepHistory: opts.keepHistory ?? false
       },
-      relayTimeoutOptions(opts.deadlineMs)
+      sshPtyRelayTimeoutOptions(opts.deadlineMs)
     )
   }
 
@@ -334,7 +328,7 @@ export class SshPtyProvider implements IPtyProvider {
     const result = await this.mux.request(
       'pty.listProcesses',
       undefined,
-      relayTimeoutOptions(opts?.deadlineMs)
+      sshPtyRelayTimeoutOptions(opts?.deadlineMs)
     )
     return (result as PtyProcessInfo[]).map((session) => ({
       ...session,
