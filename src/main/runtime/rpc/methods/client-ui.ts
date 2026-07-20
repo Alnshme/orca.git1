@@ -2,6 +2,7 @@ import type { PersistedUIState } from '../../../../shared/types'
 import { defineMethod, type RpcMethod } from '../core'
 import {
   FeatureInteractionIdParam,
+  PortableSettingsApplyRequest,
   PRBotAuthorOverrideUpdate,
   SettingsUpdate,
   UiUpdate
@@ -17,6 +18,16 @@ export const CLIENT_UI_METHODS: RpcMethod[] = [
     name: 'settings.update',
     params: SettingsUpdate,
     handler: (params, { runtime }) => ({ settings: runtime.updateClientSettings(params) })
+  }),
+  defineMethod({
+    name: 'settings.portable.get',
+    params: null,
+    handler: (_params, { runtime }) => ({ bundle: runtime.getPortableSettingsBundle() })
+  }),
+  defineMethod({
+    name: 'settings.portable.apply',
+    params: PortableSettingsApplyRequest,
+    handler: (params, { runtime }) => runtime.applyPortableSettings(params)
   }),
   defineMethod({
     name: 'settings.updatePRBotAuthorOverride',

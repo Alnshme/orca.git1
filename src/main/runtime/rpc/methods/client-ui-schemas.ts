@@ -13,6 +13,7 @@ import { isTaskProvider } from '../../../../shared/task-providers'
 import { normalizeDisabledTuiAgents } from '../../../../shared/tui-agent-selection'
 import { normalizePRBotAuthorOverrides } from '../../../../shared/pr-bot-author-overrides'
 import { normalizeWorktreeCardProperties } from '../../../../shared/worktree-card-properties'
+import { PortableSettingsApplyRequestSchema } from '../../../../shared/portable-settings'
 import type { TaskProvider } from '../../../../shared/types'
 
 const NullableString = z.string().nullable()
@@ -126,6 +127,8 @@ const GitHubProjectSettings = z
     activeProject: GitHubProjectRef.nullable()
   })
   .strict()
+
+export const PortableSettingsApplyRequest = PortableSettingsApplyRequestSchema
 
 export const SettingsUpdate = z
   .object({

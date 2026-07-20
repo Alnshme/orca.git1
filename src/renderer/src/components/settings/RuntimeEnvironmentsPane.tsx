@@ -21,6 +21,7 @@ import {
   type PublicKnownRuntimeEnvironment
 } from '../../../../shared/runtime-environments'
 import type { RuntimeStatus } from '../../../../shared/runtime-types'
+import type { PortableSettingsSyncState } from '../../../../shared/portable-settings-sync'
 import {
   describeRuntimeCompatBlock,
   evaluateRuntimeCompat,
@@ -28,6 +29,7 @@ import {
 } from '../../../../shared/protocol-compat'
 import {
   MIN_COMPATIBLE_RUNTIME_SERVER_VERSION,
+  PORTABLE_SETTINGS_RUNTIME_CAPABILITY,
   PROJECT_HOST_SETUP_RUNTIME_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   TASK_SOURCE_CONTEXT_RUNTIME_CAPABILITY,
@@ -48,6 +50,7 @@ import {
 } from '../ui/dialog'
 import { RuntimePairingUrlGenerator } from './RuntimePairingUrlGenerator'
 import { EphemeralVmRuntimesSection } from './EphemeralVmRuntimesSection'
+import { RuntimeSettingsSyncDialog } from './RuntimeSettingsSyncDialog'
 import {
   getRuntimeEnvironmentsSearchEntry,
   getWebRuntimeEnvironmentsSearchEntry
@@ -232,6 +235,36 @@ function getRuntimeServerConnectionLabel(state: RuntimeServerConnectionState): s
   }
 }
 
+function getPortableSettingsSyncLabel(state: PortableSettingsSyncState): string {
+  switch (state.phase) {
+    case 'paused':
+      return translate(
+        'auto.components.settings.RuntimeEnvironmentsPane.settingsSyncPaused',
+        'Settings sync paused'
+      )
+    case 'pending':
+      return translate(
+        'auto.components.settings.RuntimeEnvironmentsPane.settingsSyncPending',
+        'Settings waiting to sync'
+      )
+    case 'syncing':
+      return translate(
+        'auto.components.settings.RuntimeEnvironmentsPane.settingsSyncing',
+        'Syncing settings…'
+      )
+    case 'synced':
+      return translate(
+        'auto.components.settings.RuntimeEnvironmentsPane.settingsSynced',
+        'Settings synced'
+      )
+    case 'error':
+      return translate(
+        'auto.components.settings.RuntimeEnvironmentsPane.settingsSyncFailed',
+        'Settings sync failed'
+      )
+  }
+}
+
 function getRuntimeServerDotClass(state: RuntimeServerConnectionState): string {
   switch (state) {
     case 'connected':
@@ -255,12 +288,17 @@ export function RuntimeEnvironmentsPane({
   const [detailsByEnvironmentId, setDetailsByEnvironmentId] = useState<
     Record<string, RuntimeHostDetails>
   >({})
+  const [settingsSyncByEnvironmentId, setSettingsSyncByEnvironmentId] = useState<
+    Record<string, PortableSettingsSyncState>
+  >({})
   const [connectingId, setConnectingId] = useState<string | null>(null)
   const [switchingValue, setSwitchingValue] = useState<string | null>(null)
   const [removingId, setRemovingId] = useState<string | null>(null)
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null)
   const [pendingSwitchValue, setPendingSwitchValue] = useState<string | null>(null)
   const [pendingRemove, setPendingRemove] = useState<PublicKnownRuntimeEnvironment | null>(null)
+  const [pendingSettingsSync, setPendingSettingsSync] =
+    useState<PublicKnownRuntimeEnvironment | null>(null)
   const [addServerFormOpen, setAddServerFormOpen] = useState(false)
   const [shareServerFormOpen, setShareServerFormOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -377,6 +415,19 @@ export function RuntimeEnvironmentsPane({
   useEffect(() => {
     void loadEnvironments()
   }, [loadEnvironments])
+
+  useEffect(() => {
+    const applyStates = (states: PortableSettingsSyncState[]): void => {
+      if (!mountedRef.current) {
+        return
+      }
+      setSettingsSyncByEnvironmentId(
+        Object.fromEntries(states.map((state) => [state.environmentId, state]))
+      )
+    }
+    void window.api.portableSettingsSync.list().then(applyStates)
+    return window.api.portableSettingsSync.onChanged(applyStates)
+  }, [mountedRef])
 
   const closeAddServerForm = (): void => {
     if (isSaving) {
@@ -507,6 +558,13 @@ export function RuntimeEnvironmentsPane({
             )
           }
           return true
+        }
+      }
+      if (settingsSyncByEnvironmentId[environment.id]) {
+        try {
+          await window.api.portableSettingsSync.stop({ environmentId: environment.id })
+        } catch {
+          // Server removal is authoritative; a stale sync rule can self-clean afterward.
         }
       }
       await window.api.runtimeEnvironments.remove({ selector: environment.id })
@@ -875,6 +933,11 @@ export function RuntimeEnvironmentsPane({
                     const connectionState = getRuntimeServerConnectionState(details)
                     // A connected host exposes Disconnect; otherwise Connect.
                     const isReachable = connectionState === 'connected'
+                    const supportsPortableSettings =
+                      details?.runtimeStatus?.capabilities?.some(
+                        (capability) => capability === PORTABLE_SETTINGS_RUNTIME_CAPABILITY
+                      ) === true
+                    const settingsSync = settingsSyncByEnvironmentId[environment.id] ?? null
                     const actionBusy =
                       connectingId === environment.id ||
                       switchingValue === environment.id ||
@@ -909,6 +972,25 @@ export function RuntimeEnvironmentsPane({
                                 )
                               : getHostDetailsSummary(details)}
                           </p>
+                          {settingsSync ? (
+                            <p
+                              className={cn(
+                                'mt-0.5 flex items-center gap-1 text-xs',
+                                settingsSync.phase === 'error'
+                                  ? 'text-destructive'
+                                  : 'text-muted-foreground'
+                              )}
+                              title={settingsSync.lastError ?? undefined}
+                            >
+                              <RefreshCw
+                                className={cn(
+                                  'size-3',
+                                  settingsSync.phase === 'syncing' && 'animate-spin'
+                                )}
+                              />
+                              {getPortableSettingsSyncLabel(settingsSync)}
+                            </p>
+                          ) : null}
                           {detailsDescription ? (
                             <p
                               className={cn(
@@ -923,6 +1005,22 @@ export function RuntimeEnvironmentsPane({
                           ) : null}
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
+                          {isReachable && supportsPortableSettings ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              className="gap-1.5"
+                              onClick={() => setPendingSettingsSync(environment)}
+                              disabled={actionBusy}
+                            >
+                              <RefreshCw className="size-3" />
+                              {translate(
+                                'auto.components.settings.RuntimeEnvironmentsPane.syncSettings',
+                                'Sync settings'
+                              )}
+                            </Button>
+                          ) : null}
                           {isReachable ? (
                             <Button
                               type="button"
@@ -1220,6 +1318,23 @@ export function RuntimeEnvironmentsPane({
             </div>
           </div>
         </div>
+      ) : null}
+
+      {pendingSettingsSync ? (
+        <RuntimeSettingsSyncDialog
+          environmentId={pendingSettingsSync.id}
+          environmentName={pendingSettingsSync.name}
+          settings={settings}
+          syncState={settingsSyncByEnvironmentId[pendingSettingsSync.id] ?? null}
+          allowContinuousSync={canGeneratePairingUrl}
+          hostPlatform={
+            detailsByEnvironmentId[pendingSettingsSync.id]?.runtimeStatus?.hostPlatform ?? null
+          }
+          capabilities={
+            detailsByEnvironmentId[pendingSettingsSync.id]?.runtimeStatus?.capabilities ?? []
+          }
+          onClose={() => setPendingSettingsSync(null)}
+        />
       ) : null}
 
       <Dialog

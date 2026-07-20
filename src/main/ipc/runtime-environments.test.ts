@@ -239,7 +239,8 @@ describe('registerRuntimeEnvironmentHandlers', () => {
   })
 
   it('checks a saved remote runtime and records the runtime id on success', async () => {
-    registerRuntimeEnvironmentHandlers(store as never)
+    const onEnvironmentReachable = vi.fn()
+    registerRuntimeEnvironmentHandlers(store as never, { onEnvironmentReachable })
     sendRemoteRuntimeRequestMock.mockResolvedValue({
       id: 'rpc-1',
       ok: true,
@@ -267,6 +268,20 @@ describe('registerRuntimeEnvironmentHandlers', () => {
       undefined,
       50
     )
+    expect(onEnvironmentReachable).toHaveBeenCalledWith(added.environment.id)
+
+    await getStatus(null, { selector: 'desk', timeoutMs: 50 })
+    expect(onEnvironmentReachable).toHaveBeenCalledTimes(1)
+
+    sendRemoteRuntimeRequestMock.mockResolvedValueOnce({
+      id: 'rpc-offline',
+      ok: false,
+      error: { code: 'remote_runtime_unavailable', message: 'offline' },
+      _meta: { runtimeId: 'unknown' }
+    })
+    await getStatus(null, { selector: 'desk', timeoutMs: 50 })
+    await getStatus(null, { selector: 'desk', timeoutMs: 50 })
+    expect(onEnvironmentReachable).toHaveBeenCalledTimes(2)
 
     const resolve = handler<{ selector: string }, { id: string; runtimeId: string | null }>(
       'runtimeEnvironments:resolve'

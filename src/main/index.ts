@@ -29,6 +29,7 @@ import { initDaemonPtyProvider, disconnectDaemon, shutdownDaemon } from './daemo
 import { closeAllWatchers } from './ipc/filesystem-watcher'
 import { disposeWorktreeBaseDirectoryWatchers } from './ipc/worktree-base-directory-watcher'
 import { registerCoreHandlers } from './ipc/register-core-handlers'
+import { broadcastKeybindingsChanged } from './ipc/keybindings'
 import { initObservability, shutdownObservability } from './observability'
 import { registerMobileHandlers } from './ipc/mobile'
 import { initTelemetry, shutdownTelemetry, trackAppOpenedOnce, track } from './telemetry/client'
@@ -206,6 +207,11 @@ import {
 } from '../shared/runtime-types'
 import { LocalPtyProvider } from './providers/local-pty-provider'
 import { KeybindingService } from './keybindings/keybinding-service'
+import { createPortableSettingsRuntimeService } from './portable-settings-service'
+import { PortableSettingsSyncService } from './portable-settings-sync-service'
+import { registerPortableSettingsSyncHandlers } from './ipc/portable-settings-sync'
+import { callRuntimeEnvironment } from './ipc/runtime-environment-transport-routing'
+import { listEnvironments } from '../shared/runtime-environment-store'
 import { applyElectronProxySettings } from './network/proxy-settings'
 import { preserveAgentAuthBeforeRestart } from './agent-auth-restart-preservation'
 import { CliInstaller } from './cli/cli-installer'
@@ -245,6 +251,7 @@ let watcherShutdownPromise: Promise<void> | null = null
 let watcherShutdownDone = false
 let automations: AutomationService | null = null
 let keybindings: KeybindingService | null = null
+let portableSettingsSync: PortableSettingsSyncService | null = null
 // Why: a reload/teardown intent set for one renderer must not leak to a later load.
 // The recovery reload re-fires did-finish-load, so its flag lets the local-PTY orphan
 // sweep spare live sessions across that one reload (#5787).
@@ -1070,7 +1077,13 @@ function openMainWindow(): BrowserWindow {
         await preserveAgentAuthBeforeRestart({ codexRuntimeHome, claudeRuntimeAuth, store })
       },
       onOrcaProfileAuthMutation: () => desktopRelayService?.authMutated(),
-      onBeforeOrcaProfileSignOut: () => desktopRelayService?.fenceAndCloseNow()
+      onBeforeOrcaProfileSignOut: () => desktopRelayService?.fenceAndCloseNow(),
+      onRuntimeEnvironmentReachable: (environmentId) => {
+        const sync = portableSettingsSync
+        if (sync?.getState(environmentId)?.enabled) {
+          void sync.syncNow(environmentId).catch(() => undefined)
+        }
+      }
     }
   )
   automations.setWebContents(window.webContents)
@@ -1919,6 +1932,20 @@ app.whenReady().then(async () => {
       }
     }
   })
+  const settingsSyncService = new PortableSettingsSyncService({
+    configPath: join(activeOrcaProfile.profileDirectory, 'portable-settings-sync.json'),
+    store,
+    keybindings,
+    callEnvironment: (environmentId, method, params, timeoutMs) =>
+      callRuntimeEnvironment(app.getPath('userData'), environmentId, method, params, timeoutMs),
+    environmentExists: (environmentId) =>
+      listEnvironments(app.getPath('userData')).some(
+        (environment) => environment.id === environmentId
+      )
+  })
+  portableSettingsSync = settingsSyncService
+  settingsSyncService.start()
+  registerPortableSettingsSyncHandlers(settingsSyncService)
   browserManager.setSettingsResolver(() => ({ keybindings: keybindings?.getOverrides() }))
   rateLimits.setInactiveClaudeAccountsResolver(() => {
     const settings = store!.getSettings()
@@ -1982,7 +2009,11 @@ app.whenReady().then(async () => {
     getAdditionalAiVaultCodexHomePaths: () =>
       codexRuntimeHome ? [codexRuntimeHome.getHostRuntimeHomePath()] : [],
     buildAgentHookPtyEnv: () =>
-      isAgentStatusHooksEnabled(store?.getSettings()) ? agentHookServer.buildPtyEnv() : {}
+      isAgentStatusHooksEnabled(store?.getSettings()) ? agentHookServer.buildPtyEnv() : {},
+    portableSettings: createPortableSettingsRuntimeService(store, keybindings, {
+      onKeybindingsChanged: broadcastKeybindingsChanged,
+      runWithoutOutboundSync: (operation) => settingsSyncService.runWithoutOutboundSync(operation)
+    })
   })
   runtime = runtimeService
   browserManager.setBrowserGuestStateChangedListener((worktreeId) => {

@@ -65,7 +65,10 @@ function listPublicRuntimeEnvironments(): PublicKnownRuntimeEnvironment[] {
   return listEnvironments(getUserDataPath()).map(redactRuntimeEnvironment)
 }
 
-export function registerRuntimeEnvironmentHandlers(store: Store): void {
+export function registerRuntimeEnvironmentHandlers(
+  store: Store,
+  options: { onEnvironmentReachable?: (environmentId: string) => void } = {}
+): void {
   // Why: keep direct re-registration safe even though register-core-handlers
   // normally guards this path; otherwise the binary send listener can stack.
   resetSharedControlSupport()
@@ -73,6 +76,7 @@ export function registerRuntimeEnvironmentHandlers(store: Store): void {
     ipcMain.removeHandler(channel)
   }
   ipcMain.removeAllListeners('runtimeEnvironments:subscriptionBinary')
+  const reachableEnvironmentIds = new Set<string>()
 
   ipcMain.handle('runtimeEnvironments:list', (): PublicKnownRuntimeEnvironment[] =>
     listPublicRuntimeEnvironments()
@@ -102,6 +106,7 @@ export function registerRuntimeEnvironmentHandlers(store: Store): void {
         clearSharedControlSupport(args.selector)
       }
       clearActiveRuntimeEnvironmentFocusIfMatches(store, removed.id)
+      reachableEnvironmentIds.delete(removed.id)
       closeSubscriptionsForEnvironment(removed.id)
       return { removed: redactRuntimeEnvironment(removed) }
     }
@@ -119,6 +124,7 @@ export function registerRuntimeEnvironmentHandlers(store: Store): void {
         clearSharedControlSupport(args.selector)
       }
       closeSubscriptionsForEnvironment(environment.id)
+      reachableEnvironmentIds.delete(environment.id)
       return { disconnected: redactRuntimeEnvironment(environment) }
     }
   )
@@ -128,7 +134,20 @@ export function registerRuntimeEnvironmentHandlers(store: Store): void {
       _event,
       args: { selector: string; timeoutMs?: number }
     ): Promise<RuntimeRpcResponse<RuntimeStatus>> => {
-      return getRuntimeEnvironmentStatus(getUserDataPath(), args.selector, args.timeoutMs)
+      const response = await getRuntimeEnvironmentStatus(
+        getUserDataPath(),
+        args.selector,
+        args.timeoutMs
+      )
+      const environmentId = resolveEnvironment(getUserDataPath(), args.selector).id
+      // Why: status itself is polled; sync should react only to an offline-to-online edge.
+      if (!response.ok) {
+        reachableEnvironmentIds.delete(environmentId)
+      } else if (!reachableEnvironmentIds.has(environmentId)) {
+        reachableEnvironmentIds.add(environmentId)
+        options.onEnvironmentReachable?.(environmentId)
+      }
+      return response
     }
   )
   ipcMain.handle(
