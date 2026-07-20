@@ -5,6 +5,7 @@ import {
   activateWebRuntimeSessionWorktree,
   activateWebRuntimeSessionTab,
   closeWebRuntimeTerminal,
+  closeWebRuntimeTerminalTab,
   closeWebRuntimeSessionTab,
   consumePendingWebRuntimeSplitMirrorTelemetry,
   createWebRuntimeSessionBrowserTab,
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   focusBrowserTabInWorktree: vi.fn(),
   applyFreshWebSessionTabsSnapshot: vi.fn(),
   resolveHostSessionTabIdForWebSessionTab: vi.fn(),
+  acceptReplayedWebSessionTabsSnapshot: vi.fn(),
   trackTerminalPaneSplit: vi.fn(),
   getRuntimeEnvironmentIdForWorktree: vi.fn()
 }))
@@ -37,6 +39,7 @@ vi.mock('../store', () => ({
 
 vi.mock('./web-session-tabs-sync', () => ({
   applyFreshWebSessionTabsSnapshot: mocks.applyFreshWebSessionTabsSnapshot,
+  acceptReplayedWebSessionTabsSnapshot: mocks.acceptReplayedWebSessionTabsSnapshot,
   applyWebSessionTabsStorePatch: (buildPatch: (state: unknown) => unknown) =>
     mocks.setState(buildPatch),
   resolveHostSessionTabIdForWebSessionTab: mocks.resolveHostSessionTabIdForWebSessionTab
@@ -1024,6 +1027,88 @@ describe('closeWebRuntimeTerminal', () => {
       },
       timeoutMs: 15_000
     })
+  })
+
+  it('delegates explicit whole-tab close through the generation-bound handle', async () => {
+    const runtimeCall = vi.fn().mockResolvedValue({
+      id: 'close-tab',
+      ok: true,
+      result: {
+        close: {
+          handle: 'terminal-1',
+          tabId: 'tab-1',
+          closeMode: 'tab',
+          ptyKilled: false
+        }
+      }
+    })
+    vi.stubGlobal('window', {
+      api: {
+        runtimeEnvironments: {
+          call: runtimeCall
+        }
+      }
+    })
+
+    expect(
+      closeWebRuntimeTerminalTab({
+        environmentId: 'web-env-1',
+        worktreeId: WORKTREE_ID,
+        terminal: 'terminal-1'
+      })
+    ).toBe(true)
+
+    await vi.waitFor(() => expect(runtimeCall).toHaveBeenCalledTimes(1))
+    expect(runtimeCall).toHaveBeenCalledWith({
+      selector: 'web-env-1',
+      method: 'terminal.closeTab',
+      params: { terminal: 'terminal-1' },
+      timeoutMs: 15_000
+    })
+  })
+
+  it('restores the authoritative mirror when a generation-bound tab close is stale', async () => {
+    const snapshot = makeSnapshot()
+    const runtimeCall = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('terminal_handle_stale'))
+      .mockResolvedValueOnce({ id: 'list', ok: true, result: snapshot })
+    vi.stubGlobal('window', {
+      api: {
+        runtimeEnvironments: {
+          call: runtimeCall
+        }
+      }
+    })
+    mocks.applyFreshWebSessionTabsSnapshot.mockReturnValue({ state: 'restored' })
+    mocks.setState.mockImplementation((updater: (state: unknown) => unknown) => {
+      updater({ state: 'locally-pruned' })
+    })
+
+    expect(
+      closeWebRuntimeTerminalTab({
+        environmentId: 'web-env-1',
+        worktreeId: WORKTREE_ID,
+        terminal: 'terminal-stale'
+      })
+    ).toBe(true)
+
+    await vi.waitFor(() => expect(runtimeCall).toHaveBeenCalledTimes(2))
+    expect(mocks.acceptReplayedWebSessionTabsSnapshot).toHaveBeenCalledWith(
+      'web-env-1',
+      WORKTREE_ID
+    )
+    expect(runtimeCall).toHaveBeenNthCalledWith(2, {
+      selector: 'web-env-1',
+      method: 'session.tabs.list',
+      params: { worktree: `id:${WORKTREE_ID}` },
+      timeoutMs: 15_000
+    })
+    expect(mocks.applyFreshWebSessionTabsSnapshot).toHaveBeenCalledWith(
+      { state: 'locally-pruned' },
+      snapshot,
+      'web-env-1'
+    )
   })
 
   it('ignores local panes but delegates remote runtime panes from desktop or web clients', async () => {
