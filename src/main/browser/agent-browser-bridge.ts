@@ -49,6 +49,7 @@ import type {
 } from '../../shared/runtime-types'
 import { assertClipboardTextWriteWithinLimitWithYield } from '../../shared/clipboard-text'
 import { iterateBrowserTextInsertionChunks } from './browser-text-insertion'
+import { getAgentBrowserBinaryName } from './agent-browser-binary-name'
 
 // Why: must exceed agent-browser's internal timeouts (goto 30s, wait 60s) so the bridge never kills a command before its own timeout fires.
 const EXEC_TIMEOUT_MS = 90_000
@@ -171,8 +172,7 @@ type AgentBrowserBridgeOptions = {
 }
 
 function agentBrowserNativeName(): string {
-  const ext = process.platform === 'win32' ? '.exe' : ''
-  return `agent-browser-${platform()}-${arch()}${ext}`
+  return getAgentBrowserBinaryName(platform(), arch())
 }
 
 function resolveAgentBrowserBinary(): string {
