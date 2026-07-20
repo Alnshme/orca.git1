@@ -55,8 +55,12 @@ function getManagedScript(
       ...(options.skipWhenDevinImportsClaude
         ? [
             // Why: Devin imports .claude hooks by default. Skip Orca's managed
-            // Claude hook there so status posts stay attributed to Devin.
-            `if not "%DEVIN_PROJECT_DIR%"=="" goto :${WINDOWS_HOOK_STDIN_DRAIN_LABEL}`
+            // hook only for that default dir; flavor dirs share this script
+            // but belong to genuine Claude launches and must keep posting.
+            'if "%DEVIN_PROJECT_DIR%"=="" goto :orca_devin_guard_done',
+            `if "%CLAUDE_CONFIG_DIR%"=="" goto :${WINDOWS_HOOK_STDIN_DRAIN_LABEL}`,
+            `for %%I in ("%CLAUDE_CONFIG_DIR%") do if /I "%%~nxI"==".claude" goto :${WINDOWS_HOOK_STDIN_DRAIN_LABEL}`,
+            ':orca_devin_guard_done'
           ]
         : []),
       // Why: the endpoint file holds the *live* port/token for this Orca
@@ -87,8 +91,10 @@ function getManagedScript(
     ...(options.skipWhenDevinImportsClaude
       ? [
           // Why: Devin imports .claude hooks by default. Skip Orca's managed
-          // Claude hook there so status posts stay attributed to Devin.
-          'if [ -n "$DEVIN_PROJECT_DIR" ]; then',
+          // hook only for that default dir; flavor dirs share this script
+          // but belong to genuine Claude launches and must keep posting.
+          'orca_claude_config_dir=${CLAUDE_CONFIG_DIR%/}',
+          'if [ -n "$DEVIN_PROJECT_DIR" ] && { [ -z "$orca_claude_config_dir" ] || [ "${orca_claude_config_dir##*/}" = ".claude" ]; }; then',
           '  exit 0',
           'fi'
         ]
@@ -318,13 +324,22 @@ export class ClaudeHookService {
     // between our read and replace must be re-merged, not overwritten. The
     // null return keeps the no-op guarantee: nothing managed present means no
     // write at all (no file/dir creation, no reformat, no .bak roll).
-    updateHooksJsonWithRetry(configPath, (current) => {
+    const updated = updateHooksJsonWithRetry(configPath, (current) => {
       const { config: next, changed } = removeManagedHooks(
         current,
         getManagedScriptFileName(this.options.settings)
       )
       return changed ? next : null
     })
+    if (!updated) {
+      return {
+        agent: this.options.agent,
+        state: 'error',
+        configPath,
+        managedHooksPresent: false,
+        detail: `Could not parse ${this.options.displayName} settings.json`
+      }
+    }
     return this.getStatus()
   }
 }
