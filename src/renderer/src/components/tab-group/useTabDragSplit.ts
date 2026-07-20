@@ -68,6 +68,9 @@ export type TabDragItemData = {
    *  SortableTab (not at the TabBar level) to avoid re-rendering the whole tab
    *  strip on every agent-status ping. */
   agent?: TuiAgent | null
+  /** Raw process name of an unrecognized live (fork) agent, so the drag ghost
+   *  shows the same neutral glyph as the resting tab. */
+  unknownLiveProcess?: string | null
 }
 
 export type TabPaneDropData = {

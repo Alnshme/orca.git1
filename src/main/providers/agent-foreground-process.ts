@@ -1,9 +1,12 @@
 import { recognizeAgentProcessFromCommandLine } from '../../shared/agent-process-recognition'
+import { getFirstCommandToken } from '../../shared/command-token-scanner'
+import { recognizeAgentFromExecutablePath } from '../../shared/process-executable-recognition'
 import {
   getFreshProcessTableSnapshot,
   getProcessTableSnapshot,
   type ProcessTableRow
 } from '../../shared/process-table-snapshot'
+import { isShellProcess } from '../../shared/shell-process-detection'
 import {
   resolveWindowsAgentForegroundProcessWithAvailability,
   shouldInspectWindowsAgentForeground,
@@ -98,17 +101,17 @@ export async function resolveAgentForegroundProcessWithAvailability(
     }
     return {
       available: true,
-      processName: resolveAgentForegroundProcessFromPs(rows, shellPid) ?? fallbackProcess
+      processName: (await resolveAgentForegroundProcessFromPs(rows, shellPid)) ?? fallbackProcess
     }
   } catch {
     return { available: !options.fresh, processName: fallbackProcess }
   }
 }
 
-function resolveAgentForegroundProcessFromPs(
+async function resolveAgentForegroundProcessFromPs(
   rows: ProcessTableRow[],
   shellPid: number
-): string | null {
+): Promise<string | null> {
   const shellRow = rows.find((row) => row.pid === shellPid)
   const candidates = collectDescendants(rows, shellPid).sort(
     (a, b) => candidateScore(b) - candidateScore(a)
@@ -119,11 +122,34 @@ function resolveAgentForegroundProcessFromPs(
   const foregroundIsKnown =
     shellRow?.stat.includes('+') === true ||
     candidates.some((candidate) => candidate.stat.includes('+'))
+  const inspected: (ProcessTableRow & { depth: number })[] = []
   for (const candidate of candidates) {
     if (foregroundIsKnown && !candidate.stat.includes('+')) {
       continue
     }
     const recognized = recognizeAgentProcessFromCommandLine(candidate.command)
+    if (recognized) {
+      return recognized.processName
+    }
+    inspected.push(candidate)
+  }
+  return resolveForegroundAgentFromExecutableEvidence(inspected)
+}
+
+// Why: a renamed/forked agent binary (argv0 rename, native fork at a
+// non-standard path) shows an unrecognized command line, so the loop above
+// misses it. Lazily resolve the real executable image ONLY for the still-
+// unrecognized non-shell foreground candidates and re-run recognition on its
+// basename. Cost-guarded: `ps`-scan volume is untouched (no extra `ps`), the
+// lookup is per-PID cached, and only true foreground ('+') candidates probe.
+async function resolveForegroundAgentFromExecutableEvidence(
+  inspected: (ProcessTableRow & { depth: number })[]
+): Promise<string | null> {
+  for (const candidate of inspected) {
+    if (!candidate.stat.includes('+') || isShellProcess(getFirstCommandToken(candidate.command))) {
+      continue
+    }
+    const recognized = await recognizeAgentFromExecutablePath(candidate.pid, candidate.command)
     if (recognized) {
       return recognized.processName
     }
