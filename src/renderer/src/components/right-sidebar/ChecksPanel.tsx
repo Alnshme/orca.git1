@@ -88,7 +88,11 @@ import { normalizeHostedReviewHeadRef } from '../../../../shared/hosted-review-r
 import { getHostedReviewCacheKey, refreshHostedReviewCard } from '@/store/slices/hosted-review'
 import { toast } from 'sonner'
 import { useConfirmationDialog } from '@/components/confirmation-dialog'
-import { type ChecksPanelReview, selectChecksPanelReview } from './checks-panel-review'
+import {
+  type ChecksPanelReview,
+  selectChecksPanelBranchRefs,
+  selectChecksPanelReview
+} from './checks-panel-review'
 import { selectReviewCacheEntry } from './review-cache-entry-selection'
 import {
   checksPanelAsyncResultKey,
@@ -168,6 +172,7 @@ import { translate } from '@/i18n/i18n'
 import { groupPRComments, type PRCommentGroup } from '@/lib/pr-comment-groups'
 import { openChecksPanelHostedReviewUrl } from './checks-panel-hosted-review-click-routing'
 import { ChecksPanelUpdatedAtMetadata } from './checks-panel-updated-at-metadata'
+import { ChecksPanelBranchRow } from './checks-panel-branch-row'
 import {
   clearPullRequestGenerationRequiresPushBeforeCreate,
   createRunningPullRequestGenerationRecord,
@@ -4151,6 +4156,9 @@ export default function ChecksPanel(): React.JSX.Element {
             <Pencil className="size-3 text-muted-foreground/40 can-hover:opacity-0 group-hover/title:opacity-100 transition-opacity shrink-0 mt-0.5" />
           </div>
         )}
+
+        {/* Merge target (and head branch when the linked PR carries it) */}
+        <ChecksPanelBranchRow {...selectChecksPanelBranchRefs(activeReview, pr)} />
 
         {/* Updated at */}
         {activeReview.updatedAt && (
