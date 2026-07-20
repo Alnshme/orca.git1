@@ -2641,10 +2641,13 @@ export type GlobalSettings = {
   terminalCursorOpacity?: number
   terminalQuickCommands?: TerminalQuickCommand[]
   windowBackgroundBlur?: boolean
-  /** Why: Windows-only. When on, the close (X) button hides the window to the
-   *  system tray instead of quitting Orca; off keeps the default quit-on-close.
-   *  The tray icon itself is always present on Windows regardless of this flag. */
+  /** Why: Windows-only legacy alias of keepServingOnClose. Kept so existing
+   *  Windows users' stored preference still applies; new writes mirror
+   *  keepServingOnClose. The Windows tray icon is always present regardless. */
   minimizeToTrayOnClose?: boolean
+  /** Why: hiding instead of destroying the window preserves the renderer-owned
+   *  runtime graph that serves remote, mobile, and SSH clients. */
+  keepServingOnClose?: boolean
   /** Why: macOS keeps Orca running after its last window closes, so this
    *  controls the additive menu-bar entry without changing Dock behavior. */
   showMenuBarIcon?: boolean
