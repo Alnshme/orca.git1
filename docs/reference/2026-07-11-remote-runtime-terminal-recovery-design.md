@@ -226,8 +226,9 @@ At any asynchronous boundary, detach, destroy, a newer close, or a fatal error a
 | `src/main/runtime/rpc/ws-transport.test.ts` | Prove first resumed server tick re-probes instead of terminating healthy sockets. |
 | `src/shared/remote-runtime-client.ts` | Preserve structured established-stream failure semantics. |
 | `src/shared/remote-runtime-client.test.ts` | Cover one close signal for established recoverable failure. |
-| `src/shared/remote-runtime-shared-control-{connection,reconnect,requests,state,types}.ts` | Add saturated retry, fatal classification, and inbound-activity generation. |
+| `src/shared/remote-runtime-shared-control-{connection,open,reconnect,state,subscription-start}.ts` | Retain logical subscriptions through recoverable outages, stop fatal retries, cancel ownerless or stale reconnect timers, and keep jitter inside the retry cap. |
 | `src/shared/remote-runtime-shared-control-connection.test.ts` | Cover long outage recovery, fatal stop, request-only timeout, and silent-socket teardown. |
+| `src/shared/remote-runtime-shared-control-reconnect-delay.test.ts` | Cover deterministic jitter within the hard 30-second retry cap. |
 | `src/renderer/src/runtime/remote-runtime-terminal-recovery-coordinator.ts` | New environment/worktree recovery state machine and snapshot coalescing. |
 | `src/renderer/src/runtime/remote-runtime-terminal-recovery-coordinator.test.ts` | New state, retry, coalescing, cancellation, and resume tests. |
 | `src/renderer/src/runtime/remote-runtime-terminal-multiplexer.ts` | Deliver recoverable physical close without a preceding fatal pane error; preserve codes/generations. |
