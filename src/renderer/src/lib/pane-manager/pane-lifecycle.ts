@@ -9,11 +9,13 @@ import { cancelDeferredScrollRestore } from './pane-scroll'
 import { activateOrcaTerminalUnicodeProvider } from '../../../../shared/terminal-unicode-provider'
 import { attachTerminalMouseWheelMultiplier } from './pane-terminal-mouse-wheel'
 import { attachTerminalScrollIntentTracking } from './terminal-scroll-intent-dom-tracking'
+import { installTerminalLinkifierHoverResetOnWrite } from './terminal-linkifier-hover-reset-on-write'
 import { attachDomRendererFocusClassSync } from './pane-dom-focus-class-sync'
 import { attachWebgl, cancelPendingWebglRefresh, disposeWebgl } from './pane-webgl-renderer'
 import { configureLazyArabicShapingJoiner } from './terminal-arabic-shaping-joiner'
 import { TerminalLigaturesAddon } from './terminal-ligatures-addon'
 import { resolveCursorAgentImeAnchor } from './terminal-ime-anchor'
+import { throwPaneCleanupErrors } from './pane-cleanup-errors'
 
 // ---------------------------------------------------------------------------
 // Pane creation, terminal open/close, addon management
@@ -56,6 +58,11 @@ export function openTerminal(pane: ManagedPaneInternal): void {
     xtermContainer,
     pane.leafId
   )
+  // Why: a link streamed into a visible pane under a stationary pointer would
+  // otherwise stay un-underlined/un-clickable until the mouse crosses to a new
+  // line; invalidate the linkifier hover cache when output lands so the next
+  // pointer move re-linkifies it.
+  pane.linkifierHoverResetDisposable = installTerminalLinkifierHoverResetOnWrite(terminal)
 
   // Activate Orca's Unicode 11 width shim *before* any caller-driven write. CJK / emoji /
   // ZWJ codepoints get baked into the buffer at the active unicode version on
@@ -210,23 +217,6 @@ export type MovedPaneSplitState = {
   shouldReattachWebgl: boolean
 }
 
-export function runPaneCleanupStep(cleanupErrors: unknown[], cleanup: () => void): void {
-  try {
-    cleanup()
-  } catch (error) {
-    cleanupErrors.push(error)
-  }
-}
-
-export function throwPaneCleanupErrors(cleanupErrors: unknown[], message: string): void {
-  if (cleanupErrors.length === 1) {
-    throw cleanupErrors[0]
-  }
-  if (cleanupErrors.length > 1) {
-    throw new AggregateError(cleanupErrors, message)
-  }
-}
-
 export function preparePanesForSplitMove(
   sourceContainer: HTMLElement,
   fallbackPane: ManagedPaneInternal,
@@ -268,6 +258,7 @@ type PaneCleanupField =
   | 'arabicShapingJoinerCleanup'
   | 'compositionHandler'
   | 'focusClassSyncCleanup'
+  | 'linkifierHoverResetDisposable'
   | 'ligaturesAddon'
   | 'paneDragCleanup'
   | 'paneMouseEnterHandler'
@@ -325,6 +316,7 @@ function createPaneResourceCleanupLedger(pane: ManagedPaneInternal): PaneCleanup
   trackPaneCleanupField(ledger, pane, 'paneDragCleanup', (cleanup) => cleanup())
   trackPaneCleanupField(ledger, pane, 'focusClassSyncCleanup', (cleanup) => cleanup())
   trackPaneCleanupField(ledger, pane, 'terminalScrollIntentDisposable', (item) => item.dispose())
+  trackPaneCleanupField(ledger, pane, 'linkifierHoverResetDisposable', (item) => item.dispose())
   trackPaneCleanupField(ledger, pane, 'arabicShapingJoinerCleanup', (cleanup) => cleanup())
   trackPaneCleanupField(ledger, pane, 'compositionHandler', (handler) => {
     pane.terminal.element?.removeEventListener('compositionstart', handler)

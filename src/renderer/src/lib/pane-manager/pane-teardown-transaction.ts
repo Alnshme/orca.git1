@@ -7,12 +7,8 @@ import type { DragReorderCallbacks } from './pane-drag-reorder'
 import { updateMultiPaneState } from './pane-drag-reorder'
 import { applyPaneOpacity } from './pane-divider'
 import { findPaneChildren, promoteSibling, removeDividers, safeFit } from './pane-tree-ops'
-import {
-  disposePane,
-  runPaneCleanupLedger,
-  runPaneCleanupStep,
-  throwPaneCleanupErrors
-} from './pane-lifecycle'
+import { disposePane, runPaneCleanupLedger } from './pane-lifecycle'
+import { runPaneCleanupStep, throwPaneCleanupErrors } from './pane-cleanup-errors'
 
 export type CloseManagedPaneArgs = {
   paneId: number

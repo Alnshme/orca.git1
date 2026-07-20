@@ -41,8 +41,7 @@ import {
   clearPtyOwnershipForConnection,
   clearProviderPtyState,
   deletePtyOwnership,
-  setPtyOwnership,
-  answerStartupTerminalColorQueriesForPty
+  setPtyOwnership
 } from '../ipc/pty'
 import {
   recordHiddenRendererPtyDataDrop,
@@ -675,26 +674,35 @@ export class SshRelaySession {
     const ptyProvider = new SshPtyProvider(this.targetId, mux, this.remoteCliBridgeEnv ?? undefined)
     registerSshPtyProvider(this.targetId, ptyProvider)
 
+    const connection = this.requireReadyConnection()
+    const createSftp =
+      connection.usesSystemSshTransport?.() === true
+        ? undefined
+        : (options?: { signal?: AbortSignal }) => this.requireReadyConnection().sftp(options)
+    // Why: getHostPlatform() falls back to this.hostPlatform when the full
+    // remote CLI bridge env is incomplete, so path rules still match the host.
+    const hostPlatform = this.getHostPlatform() ?? undefined
     const fsProvider = new SshFilesystemProvider(
       this.targetId,
       mux,
-      () => this.requireReadyConnection().sftp(),
+      createSftp,
       {
         downloadFile: (sourcePath, destinationPath) =>
           this.requireReadyConnection().downloadFile(sourcePath, destinationPath, {
-            hostPlatform: this.remoteCliBridgeEnv?.hostPlatform
+            hostPlatform
           }),
         openFileUploadSession: () =>
           this.requireReadyConnection().openFileUploadSession({
-            hostPlatform: this.remoteCliBridgeEnv?.hostPlatform
+            hostPlatform
           }),
         writeBuffer: (remotePath, contents, options) =>
           this.requireReadyConnection().writeBuffer(remotePath, contents, {
-            hostPlatform: this.remoteCliBridgeEnv?.hostPlatform,
+            hostPlatform,
             append: options.append,
             exclusive: options.exclusive
           })
-      }
+      },
+      hostPlatform
     )
     registerSshFilesystemProvider(this.targetId, fsProvider)
 
@@ -932,6 +940,7 @@ export class SshRelaySession {
         toolAgentType?: unknown
         isReplay?: unknown
         providerSession?: unknown
+        providerSessionOnly?: unknown
         payload?: unknown
       }
       if (typeof envelope.paneKey !== 'string') {
@@ -963,6 +972,7 @@ export class SshRelaySession {
             typeof envelope.toolAgentType === 'string' ? envelope.toolAgentType : undefined,
           isReplay: envelope.isReplay === true ? true : undefined,
           providerSession: envelope.providerSession,
+          providerSessionOnly: envelope.providerSessionOnly === true ? true : undefined,
           payload: envelope.payload
         },
         this.targetId
@@ -1009,6 +1019,10 @@ export class SshRelaySession {
 
     if (reason === 'shutdown') {
       clearPtyOwnershipForConnection(this.targetId)
+    } else {
+      // Why: handlers are detached above, so no late event can recreate a
+      // stamped status between this clear and reconnect replay.
+      agentHookServer.clearStatusEntriesForConnection(this.targetId)
     }
 
     const ptyProvider = getSshPtyProvider(this.targetId)
@@ -1105,14 +1119,23 @@ export class SshRelaySession {
 
   private wireUpPtyEvents(ptyProvider: SshPtyProvider): void {
     ptyProvider.onData((payload) => {
-      const seq = this.runtime?.onPtyData(
-        payload.id,
-        payload.data,
-        Date.now(),
-        payload.data.length,
-        payload.terminalHandle
-      )
-      const rendererData = answerStartupTerminalColorQueriesForPty(payload.id, payload.data)
+      const rawLength = payload.sequenceChars ?? payload.data.length
+      const seq = payload.terminalHandle
+        ? this.runtime?.onPtyData(
+            payload.id,
+            payload.data,
+            Date.now(),
+            rawLength,
+            payload.transformed ?? false,
+            payload.terminalHandle
+          )
+        : this.runtime?.onPtyData(
+            payload.id,
+            payload.data,
+            Date.now(),
+            rawLength,
+            payload.transformed
+          )
       const win = this.getMainWindow()
       if (!win || win.isDestroyed()) {
         return
@@ -1124,7 +1147,7 @@ export class SshRelaySession {
       // OSC-9999-only chunks legitimately strip to empty in the renderer.
       const store = this.store as { getSettings?: Store['getSettings'] }
       if (shouldDropHiddenRendererPtyData(payload.id, store.getSettings?.())) {
-        const drop = recordHiddenRendererPtyDataDrop(payload.id, payload.data.length)
+        const drop = recordHiddenRendererPtyDataDrop(payload.id, rawLength)
         if (drop.shouldEmitRestoreMarker) {
           win.webContents.send('pty:modelRestoreNeeded', {
             id: payload.id,
@@ -1134,16 +1157,12 @@ export class SshRelaySession {
         }
         return
       }
-      // Why: startup color-query answering can strip query-only chunks to
-      // empty; skip empty sends and only attach seq metadata when the chunk
-      // reaches the renderer unmodified (seq tracks raw stream offsets).
-      if (rendererData.length > 0) {
+      if (payload.data.length > 0 || payload.transformed) {
         win.webContents.send('pty:data', {
           ...payload,
-          data: rendererData,
-          ...(rendererData === payload.data && typeof seq === 'number'
-            ? { seq, rawLength: payload.data.length }
-            : {})
+          ...(typeof seq === 'number' ? { seq } : {}),
+          rawLength,
+          ...(payload.transformed ? { transformed: true } : {})
         })
       }
     })
@@ -1159,7 +1178,11 @@ export class SshRelaySession {
       deletePtyOwnership(payload.id)
       this.forwardedReattachReplayByPty.delete(payload.id)
       this.store.markSshRemotePtyLease(this.targetId, relayPtyId, 'terminated')
-      this.runtime?.onPtyExit(payload.id, payload.code, payload.terminalHandle)
+      if (payload.terminalHandle) {
+        this.runtime?.onPtyExit(payload.id, payload.code, payload.terminalHandle)
+      } else {
+        this.runtime?.onPtyExit(payload.id, payload.code)
+      }
       const win = this.getMainWindow()
       if (win && !win.isDestroyed()) {
         win.webContents.send('pty:exit', payload)
