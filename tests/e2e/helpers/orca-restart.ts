@@ -22,6 +22,7 @@ import path from 'node:path'
 import { getE2ECompletedOnboardingProfile } from './e2e-completed-onboarding-profile'
 import { getOrcaElectronLaunchArgs } from './electron-launch-args'
 import { cleanupE2EDaemons, closeElectronAppForE2E } from './electron-process-shutdown'
+import type { TerminalBackendPreference } from '../../../src/shared/terminal-backend'
 
 type LaunchedOrca = {
   app: ElectronApplication
@@ -64,14 +65,19 @@ function shouldLaunchHeadful(testInfo: TestInfo): boolean {
   return testInfo.project.metadata.orcaHeadful === true
 }
 
-function launchEnv(userDataDir: string, headful: boolean): NodeJS.ProcessEnv {
+function launchEnv(
+  userDataDir: string,
+  headful: boolean,
+  extraEnv: NodeJS.ProcessEnv = {}
+): NodeJS.ProcessEnv {
   const { ELECTRON_RUN_AS_NODE: _unused, ...cleanEnv } = process.env
   void _unused
   return {
     ...cleanEnv,
     NODE_ENV: 'development',
     ORCA_E2E_USER_DATA_DIR: userDataDir,
-    ...(headful ? { ORCA_E2E_HEADFUL: '1' } : { ORCA_E2E_HEADLESS: '1' })
+    ...(headful ? { ORCA_E2E_HEADFUL: '1' } : { ORCA_E2E_HEADLESS: '1' }),
+    ...extraEnv
   }
 }
 
@@ -82,7 +88,10 @@ function launchEnv(userDataDir: string, headful: boolean): NodeJS.ProcessEnv {
  * env stripping, headful toggle) so behavior differences between fixtures
  * don't leak in as false positives for persistence bugs.
  */
-export function createRestartSession(testInfo: TestInfo): RestartSession {
+export function createRestartSession(
+  testInfo: TestInfo,
+  extraEnv: NodeJS.ProcessEnv = {}
+): RestartSession {
   const mainPath = path.join(process.cwd(), 'out', 'main', 'index.js')
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'orca-e2e-restart-'))
   const headful = shouldLaunchHeadful(testInfo)
@@ -98,7 +107,7 @@ export function createRestartSession(testInfo: TestInfo): RestartSession {
   const launch = async (): Promise<LaunchedOrca> => {
     const app = await electron.launch({
       args: getOrcaElectronLaunchArgs(mainPath, headful),
-      env: launchEnv(userDataDir, headful)
+      env: launchEnv(userDataDir, headful, extraEnv)
     })
     const page = await app.firstWindow({ timeout: 120_000 })
     await page.waitForLoadState('domcontentloaded')
@@ -125,7 +134,11 @@ export function createRestartSession(testInfo: TestInfo): RestartSession {
  * active on its worktree. Matches the shared fixture's setup path so the
  * first-launch state lines up with what real users persist.
  */
-export async function attachRepoAndOpenTerminal(page: Page, repoPath: string): Promise<string> {
+export async function attachRepoAndOpenTerminal(
+  page: Page,
+  repoPath: string,
+  options: { terminalBackendPreference?: TerminalBackendPreference } = {}
+): Promise<string> {
   if (!isValidGitRepo(repoPath)) {
     throw new Error(`attachRepoAndOpenTerminal: ${repoPath} is not a git repo`)
   }
@@ -197,22 +210,29 @@ export async function attachRepoAndOpenTerminal(page: Page, repoPath: string): P
     )
     .toBe(true)
 
-  const worktreeId = await page.evaluate((repoId: string) => {
-    const store = window.__store
-    if (!store) {
-      return null
-    }
-    const state = store.getState()
-    // Why: repo identity remains stable when Windows canonicalizes path casing
-    // or separators between the IPC and renderer layers.
-    const repoWorktrees = state.worktreesByRepo[repoId] ?? []
-    const primary = repoWorktrees.find((worktree) => worktree.isMainWorktree) ?? repoWorktrees[0]
-    if (!primary) {
-      return null
-    }
-    state.setActiveWorktree(primary.id)
-    return primary.id
-  }, repoId)
+  const worktreeId = await page.evaluate(
+    async ({ repoId, terminalBackendPreference }) => {
+      const store = window.__store
+      if (!store) {
+        return null
+      }
+      const state = store.getState()
+      // Why: repo identity remains stable when Windows canonicalizes path casing
+      // or separators between the IPC and renderer layers.
+      const repoWorktrees = state.worktreesByRepo[repoId] ?? []
+      const primary = repoWorktrees.find((worktree) => worktree.isMainWorktree) ?? repoWorktrees[0]
+      if (!primary) {
+        return null
+      }
+      const project = state.projects.find((candidate) => candidate.sourceRepoIds.includes(repoId))
+      if (project && terminalBackendPreference) {
+        await state.updateProject(project.id, { terminalBackendPreference })
+      }
+      state.setActiveWorktree(primary.id)
+      return primary.id
+    },
+    { repoId, terminalBackendPreference: options.terminalBackendPreference }
+  )
 
   if (!worktreeId) {
     throw new Error('attachRepoAndOpenTerminal: test repo did not surface in the store')
