@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react-native'
 import type { MobileSessionTab } from '../../app/h/[hostId]/session/mobile-session-route-types'
-import { ActionSheetModal } from '../components/ActionSheetModal'
+import { ActionSheetModal, type ActionSheetAction } from '../components/ActionSheetModal'
 import { getMobileSessionTabTitle } from './mobile-terminal-tab-agent'
 
 type BrowserTab = Extract<MobileSessionTab, { type: 'browser' }>
@@ -13,8 +13,10 @@ export function MobileBrowserTabActionSheet(props: {
   onClose: () => void
   onNavigate: (target: BrowserTab, method: MobileBrowserNavigationMethod) => void
   onCloseTab: (target: BrowserTab) => void
+  /** Rendered after Close — the session route appends its bulk-close actions here. */
+  trailingActions?: ActionSheetAction[]
 }): React.JSX.Element {
-  const { target, onClose, onNavigate, onCloseTab } = props
+  const { target, onClose, onNavigate, onCloseTab, trailingActions = [] } = props
   return (
     <ActionSheetModal
       visible={target != null}
@@ -71,7 +73,8 @@ export function MobileBrowserTabActionSheet(props: {
               onCloseTab(current)
             }
           }
-        }
+        },
+        ...trailingActions
       ]}
       onClose={onClose}
     />
